@@ -13,18 +13,16 @@ const stocks = [
   { symbol:'SUNPHARMA', name:'Sun Pharmaceutical Industries', price:1786.10, change:-1.12, volumeRatio:1.1, volatility:2.0, sector:'Pharma', marketCap:'₹4.3L Cr', pe:32.4, beta:0.58, eventProximity:false },
   { symbol:'MARUTI', name:'Maruti Suzuki India', price:12840.00, change:2.31, volumeRatio:2.2, volatility:3.1, sector:'Automobile', marketCap:'₹4.1L Cr', pe:27.9, beta:1.05, eventProximity:false },
   { symbol:'TATASTEEL', name:'Tata Steel', price:164.35, change:-2.68, volumeRatio:2.8, volatility:4.4, sector:'Metals', marketCap:'₹2.0L Cr', pe:41.6, beta:1.28, eventProximity:false },
-  { symbol:'ABC', name:'ABC Industries (Demo)', price:824.40, change:11.24, volumeRatio:5.7, volatility:6.1, sector:'Industrial', marketCap:'₹0.4L Cr', pe:46.8, beta:1.62, eventProximity:true },
   { symbol:'ITC', name:'ITC Limited', price:478.65, change:0.28, volumeRatio:1.0, volatility:1.5, sector:'FMCG', marketCap:'₹6.0L Cr', pe:23.5, beta:0.51, eventProximity:false }
 ];
 
-const CONFIG = window.SCRIPTVIGIL_CONFIG || { defaultLookbackDays:20, lookbackOptions:[5,10,20,30,60], apiBaseUrl:'http://127.0.0.1:8000/api', dataMode:'demo' };
+const CONFIG = window.SCRIPTVIGIL_CONFIG || { defaultLookbackDays:20, lookbackOptions:[5,10,20,30,60], apiBaseUrl:'http://127.0.0.1:8002/api', dataMode:'demo' };
 const state = { page:'dashboard', selected:'RELIANCE', selectedListing:null, timeframe:'1M', lookbackDays:CONFIG.defaultLookbackDays || 20, providerSelection:null, providerChartCandles:null, providerChartKey:null, providerChartUpdatedAt:null, providerChartTicker:null, providerChartSource:null, chartPlotModel:null, chartHoverIndex:null, chartRequestId:0, directoryUniverse:[], directoryUniverseFetchedAt:0, directoryUniverseComplete:false, directoryUniverseError:null, surveillanceView:[], surveillanceQuery:'', surveillanceExchange:'ALL', surveillancePage:0, surveillancePageSize:50, reviewRecords:[] };
 const pageContent = document.getElementById('pageContent');
 const globalSearch = document.getElementById('globalSearch');
 const searchSuggestions = document.getElementById('searchSuggestions');
 const modalBackdrop = document.getElementById('modalBackdrop');
 const modal = document.getElementById('modal');
-const historyCache = new Map();
 const providerAnalysisCache = new Map();
 const SELECTED_LISTING_STORAGE_KEY = 'scripvigil-selected-listing-v1';
 const REVIEW_STORAGE_KEY = 'scripvigil-provider-review-records-v1';
@@ -168,7 +166,7 @@ function cacheProviderAnalysis(listing, days, data) {
   const key = analysisKey(listing, days);
   providerAnalysisCache.set(key, {data, error:null, fetchedAt:Date.now()});
   const id = key;
-  const previous = state.reviewRecords.find(item => item.id === id);
+  const previous = state.reviewRecords.find(item => item.id === id && item.as_of === data.as_of && item.classification === data.classification);
   const flags = Array.isArray(data.surveillance_flags) ? data.surveillance_flags : [];
   const record = {
     id,
@@ -181,6 +179,7 @@ function cacheProviderAnalysis(listing, days, data) {
     provider: data.provider || 'Yahoo Finance',
     data_status: data.data_status || 'historical_provider_data',
     analyzed_at: new Date().toISOString(),
+    as_of: data.as_of || null,
     lookback_days: Number(days),
     latest_close: data.latest_close ?? null,
     daily_change_percent: data.daily_change_percent ?? null,
@@ -237,7 +236,7 @@ function classificationBadge(value) {
   return `<span class="badge ${cls}">${escapeHtml(v)}</span>`;
 }
 async function fetchJson(url) {
-  const response = await fetch(url, {cache:'no-store'});
+  const response = await fetch(url, {cache:'no-store',signal:AbortSignal.timeout(90000)});
   let data;
   try { data = await response.json(); } catch (_) { data = {}; }
   if (!response.ok) {
@@ -275,19 +274,14 @@ async function hydrateCompanyPage(expectedPage, {force=false}={}) {
   const cached = providerAnalysisCache.get(key);
   const maxAge = cached && cached.error ? 45000 : 180000;
   if (!force && cached && Date.now() - cached.fetchedAt < maxAge) return;
-  const url = new URL(`${CONFIG.apiBaseUrl}/market/yahoo-analyze`);
-  url.searchParams.set('symbol', listing.symbol || listing.security_code);
-  url.searchParams.set('exchange', listing.exchange);
-  url.searchParams.set('lookback_days', String(state.lookbackDays));
+  const days=state.lookbackDays;
   try {
-    const data = await fetchJson(url.toString());
-    if (state.page !== expectedPage || listingKey(state.selectedListing) !== listingKey(listing)) return;
-    cacheProviderAnalysis(listing, state.lookbackDays, data);
-    render();
-  } catch (error) {
-    if (state.page !== expectedPage || listingKey(state.selectedListing) !== listingKey(listing)) return;
-    cacheProviderAnalysisError(listing, state.lookbackDays, error.message);
-    render();
+    const data=await requestScreen(listing,days);
+    if(state.page!==expectedPage || listingKey(state.selectedListing)!==listingKey(listing) || state.lookbackDays!==days)return;
+    cacheProviderAnalysis(listing,days,data);render();
+  }catch(error){
+    if(state.page!==expectedPage || listingKey(state.selectedListing)!==listingKey(listing) || state.lookbackDays!==days)return;
+    cacheProviderAnalysisError(listing,days,error.message);render();
   }
 }
 async function loadRealDirectoryUniverse(expectedPage='surveillance', {force=false}={}) {
@@ -421,61 +415,11 @@ function closeModal() { modalBackdrop.classList.add('hidden'); }
 modalBackdrop.addEventListener('click', e => { if (e.target === modalBackdrop) closeModal(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
-function demoHistory(stock) {
-  if (historyCache.has(stock.symbol)) return historyCache.get(stock.symbol);
-  const seed = stock.symbol.split('').reduce((sum, ch) => sum + ch.charCodeAt(0), 0);
-  const returns = [];
-  const volume = [];
-  for (let i=0; i<60; i++) {
-    const waveA = Math.sin((i + seed) * .73) * (0.52 + stock.volatility * .045);
-    const waveB = Math.cos((i + seed) * .29) * .34;
-    const drift = Math.sin((i + seed) * .11) * .08;
-    returns.push(waveA + waveB + drift);
-    volume.push(1 + Math.sin((i + seed) * .41) * .17 + Math.cos((i + seed) * .19) * .075);
-  }
-  // Normalise the synthetic last-20-session volumes to a baseline of 1.0.
-  const last20Mean = average(volume.slice(-20));
-  const normalizedVolume = volume.map(v => v / (last20Mean || 1));
-  const record = { returns, volume:normalizedVolume };
-  historyCache.set(stock.symbol, record);
-  return record;
-}
-
-function getWindowMetrics(stock, days=state.lookbackDays) {
-  const lookback = clamp(Number(days) || 20, 5, 60);
-  const history = demoHistory(stock);
-  const returns = history.returns.slice(-lookback);
-  const historicalVolumes = history.volume.slice(-lookback);
-  const averageReturn = average(returns);
-  const returnStd = standardDeviation(returns);
-  const returnZ = (stock.change - averageReturn) / returnStd;
-  // Current demo volume is expressed relative to the normalised 20-session average.
-  const currentVolume = stock.volumeRatio;
-  const volumeBaseline = average(historicalVolumes) || 1;
-  const volumeRatio = currentVolume / volumeBaseline;
-  const priceSignal = clamp((Math.abs(returnZ) - 1.5) * 17, 0, 100);
-  const volumeSignal = clamp((volumeRatio - 1) * 22, 0, 100);
-  const volatilitySignal = clamp((stock.volatility - 1.5) * 17, 0, 100);
-  const marketSignal = clamp(Math.abs(stock.change - 0.7) * 6, 0, 100);
-  const eventSignal = stock.eventProximity ? 80 : 0;
-  const score = Math.round(clamp(priceSignal*.30 + volumeSignal*.30 + volatilitySignal*.18 + marketSignal*.12 + eventSignal*.10, 0, 100));
-  const avgAbsReturn = average(returns.map(Math.abs));
-  return {
-    days:lookback, averageReturn, returnStd, returnZ, priceSignal:Math.round(priceSignal),
-    volumeBaseline, volumeRatio, volumeSignal:Math.round(volumeSignal),
-    volatilitySignal:Math.round(volatilitySignal), marketSignal:Math.round(marketSignal),
-    eventSignal, avgAbsReturn, score
-  };
-}
-function getAlertStocks(days=state.lookbackDays) {
-  return stocks.map(stock => ({ stock, metrics:getWindowMetrics(stock, days) })).sort((a,b) => b.metrics.score-a.metrics.score);
-}
-
 function header(eyebrow, title, subtitle, actions='') {
   return `<div class="page-head"><div><div class="eyebrow">${eyebrow}</div><h1>${title}</h1><p class="subtitle">${subtitle}</p></div><div class="page-actions">${actions}</div></div>`;
 }
 function pageFooter() {
-  return '<div class="footer-note">Sample cards and index snapshots are illustrative. The selected chart attempts provider refresh every 60 seconds where available; data may be delayed and is not a guaranteed live feed. Surveillance flags are review signals, not proof of insider trading.</div>';
+  return '<div class="footer-note">Historical charts and watchlist screening use provider data where available. Private Upstox quotes are separate from the historical chart. The selected chart attempts provider refresh every 60 seconds where available; data may be delayed and is not a guaranteed live feed. Surveillance flags are review signals, not proof of insider trading.</div>';
 }
 
 function render() {
@@ -487,11 +431,16 @@ function render() {
     surveillance:renderSurveillance,
     alerts:renderAlerts,
     reports:renderReports,
+    news:renderNewsIntelligence,
     methodology:renderMethodology
   };
   pageContent.innerHTML = (pages[state.page] || renderDashboard)();
   document.querySelectorAll('.nav-item[data-page]').forEach(btn => btn.classList.toggle('active', btn.dataset.page === state.page));
   bindCommon();
+  if(state.page==='news') loadNewsIntelligence();
+  if (['surveillance','alerts'].includes(state.page)) mountPersistentPanel();
+  if (window.ScripVigilQuotes) window.ScripVigilQuotes.refresh();
+  if(state.page==='dashboard'){paintWatchHistory();scanWatchlist();}
   if (['dashboard','stocks','forecast'].includes(state.page)) window.setTimeout(() => { drawChart(); refreshMainChartData({quiet:true}); }, 35);
   if (state.page === 'directory') window.setTimeout(() => loadDirectoryPage(), 25);
   if (['forecast','surveillance','alerts','reports'].includes(state.page)) {
@@ -532,28 +481,62 @@ function bindCommon() {
   };
 }
 
+const watchHistory = new Map();
+let watchScanRunning = false;
 function miniSparkline(stock) {
-  const hist = demoHistory(stock).returns.slice(-18);
-  let value = 100;
-  const values = [value];
-  hist.forEach(change => { value += change * 0.22; values.push(value); });
-  const min = Math.min(...values), max = Math.max(...values), range = max - min || 1;
-  const pts = values.map((v, i) => `${3 + i * 154 / (values.length - 1)},${34 - ((v - min) / range) * 28}`).join(' ');
-  const color = stock.change >= 0 ? '#29a681' : '#dc6478';
-  const first = pts.split(' ')[0], last = pts.split(' ').at(-1);
-  const fillPath = `M ${first} L ${pts.replaceAll(' ', ' L ')} L 157,38 L 3,38 Z`;
-  return `<svg class="sparkline ${stock.change >= 0 ? 'positive' : 'negative'}" viewBox="0 0 160 42" aria-label="Illustrative ${escapeHtml(stock.symbol)} sparkline"><path class="spark-fill" d="${fillPath}" fill="${color}" opacity=".10"></path><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></polyline><circle cx="${last.split(',')[0]}" cy="${last.split(',')[1]}" r="2.6" fill="${color}"></circle></svg>`;
+  const a = watchHistory.get(stock.symbol)?.data;
+  const values = (a?.candles || []).map(c=>c.close).filter(Number.isFinite);
+  if(values.length<2) return '<small>Historical chart unavailable / not loaded</small>';
+  const min=Math.min(...values), range=Math.max(...values)-min||1;
+  const pts=values.map((v,i)=>`${3+i*154/(values.length-1)},${34-(v-min)/range*28}`).join(' ');
+  const color=values.at(-1)>=values[0]?'#29a681':'#dc6478';
+  return `<svg class="sparkline" viewBox="0 0 160 42" aria-label="Historical closing prices"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="2"/></svg><small>${escapeHtml(a.provider)} · through ${escapeHtml(a.as_of)}</small>`;
+}
+async function requestScreen(listing,days) {
+  const url=new URL(`${CONFIG.apiBaseUrl}/market/yahoo-analyze`);
+  url.searchParams.set('symbol',listing.symbol);url.searchParams.set('exchange',listing.exchange);url.searchParams.set('lookback_days',days);
+  let primary;
+  try {primary=await fetchJson(url.toString());if(primary.classification!=='Insufficient data')return primary;throw new Error('Incomplete historical baseline');}
+  catch(error) {
+    const key=window.ScripVigilQuotes?.equityKey(listing);
+    if(!CONFIG.upstoxEnabled || !key){if(primary)return primary;throw error;}
+    const fallback=new URL(`${CONFIG.apiBaseUrl}/market/analyze`);
+    fallback.searchParams.set('instrument_key',key);fallback.searchParams.set('lookback_days',days);
+    try {const result=await fetchJson(fallback.toString());
+    if(primary && result.classification==='Insufficient data')return primary;
+    return {...result,ticker:listing.symbol,exchange:listing.exchange,symbol:listing.symbol};} catch(fallbackError){if(primary)return primary;throw new Error(`${error.message}; Upstox fallback: ${fallbackError.message}`);}
+  }
+}
+async function scanWatchlist(force=false) {
+  if(watchScanRunning)return;
+  watchScanRunning=true;
+  const days=20;
+  try {
+    for(const stock of stocks) {
+      if(!force && Date.now()-(watchHistory.get(stock.symbol)?.at||0)<900000)continue;
+      const listing={symbol:stock.symbol,exchange:'NSE',company_name:stock.name};
+      try {const data=await requestScreen(listing,days);watchHistory.set(stock.symbol,{data,at:Date.now()});cacheProviderAnalysis(listing,days,data);}
+      catch(error){watchHistory.set(stock.symbol,{error:error.message,at:Date.now()});}
+      paintWatchHistory();
+    }
+  } finally {watchScanRunning=false;paintWatchHistory();}
+}
+function paintWatchHistory(){
+  document.querySelectorAll('[data-real-spark]').forEach(el=>{el.innerHTML=miniSparkline(findStock(el.dataset.realSpark));});
+  document.querySelectorAll('[data-real-metric]').forEach(el=>{
+    const a=watchHistory.get(el.dataset.realMetric)?.data;
+    el.innerHTML=a?`${formatMetric(a.volume_ratio)}× · ${classificationBadge(a.classification)} · ${escapeHtml(a.as_of)}`:'Not screened / unavailable';
+  });
+  const results=[...watchHistory.values()].map(x=>x.data).filter(Boolean);
+  const counts={screened:results.filter(x=>x.anomaly_score!=null).length,high:results.filter(x=>x.classification==='High').length,watch:results.filter(x=>['High','Watch'].includes(x.classification)).length};
+  for(const [k,v] of Object.entries(counts)){const el=document.querySelector(`[data-scan-count="${k}"]`);if(el)el.textContent=v;}
+  const label=document.getElementById('watchScanStatus');if(label)label.textContent=watchScanRunning?'Screening watchlist…':`${results.length}/${stocks.length} results · 20-session window`;
 }
 
 function renderDashboard() {
-  const topAlert = getAlertStocks()[0];
-  const scan = getAlertStocks();
-  const high = scan.filter(x => x.metrics.score >= 75).length;
-  const watch = scan.filter(x => x.metrics.score >= 50 && x.metrics.score < 75).length;
+
   const featured = ['RELIANCE','TCS','HDFCBANK','INFY','ICICIBANK','MARUTI'].map(findStock);
-  const selected = findStock(state.selected);
-  const positiveCount = stocks.filter(s => s.change >= 0).length;
-  const negativeCount = stocks.length - positiveCount;
+  const selected = activeListing() || findStock(state.selected);
   return `
     <section class="market-hero">
       <div class="hero-kicker"><span class="hero-kicker-mark">✦</span> FREE MARKET DISCOVERY <span class="hero-kicker-line"></span><span class="hero-kicker-note">NSE + BSE EQUITIES</span></div>
@@ -574,27 +557,26 @@ function renderDashboard() {
     </section>
 
     <div class="market-section-head">
-      <div><div class="eyebrow">MARKET OVERVIEW</div><h2>Markets at a glance</h2><p>Sample watchlist and illustrative snapshots. Choose a scrip to open its analysis.</p></div>
-      <div class="market-section-tools"><span class="data-state-tag"><i class="pulse-dot"></i> Sample snapshots</span><button class="btn" id="refreshBtn">↻ Refresh view</button></div>
+      <div><div class="eyebrow">MARKET OVERVIEW</div><h2>Markets at a glance</h2><p>Upstox quotes in private mode; mini charts use historical closing prices.</p></div>
+      <div class="market-section-tools"><span class="data-state-tag"><i class="pulse-dot"></i> <span id="quoteWatchlistStatus">Awaiting quotes</span></span><button class="btn" id="refreshBtn">↻ Refresh view</button></div>
     </div>
 
     <div class="market-stocks-grid" id="marketStocksGrid">
       ${featured.map(s => `<button class="market-stock-card" data-go="stocks" data-stock="${s.symbol}" data-sector="${escapeHtml(s.sector)}" type="button">
-        <div class="market-card-top"><div class="market-card-identity">${renderCompanyLogo({...s, exchange: 'NSE', ticker: s.symbol + '.NS'}, 'market-stock-avatar', 64)}<span><strong>${escapeHtml(s.symbol)}</strong><small>${escapeHtml(s.name)}</small></span></div><span class="market-favourite" aria-hidden="true">☆</span></div>
-        <div class="market-card-chart">${miniSparkline(s)}</div>
-        <div class="market-card-bottom"><strong>${money(s.price)}</strong><span class="${s.change>=0?'up':'down'}">${s.change>=0?'↗':'↘'} ${signed(s.change)}</span></div>
+        <div class="market-card-top"><div class="market-card-identity">${renderCompanyLogo({...s, exchange: 'NSE', ticker: s.symbol + '.NS'}, 'market-stock-avatar', 64)}<span><strong>${escapeHtml(s.symbol)}</strong><small>${escapeHtml(s.name)}</small></span></div><div class="market-card-bottom market-card-quote" data-quote-symbol="${s.symbol}"><strong>—</strong><span>${CONFIG.upstoxEnabled ? "Loading quote" : "Private quote unavailable"}</span></div></div>
+        <div class="market-card-chart" data-real-spark="${s.symbol}">${miniSparkline(s)}</div>
       </button>`).join('')}
     </div>
 
     <div class="market-terminal-grid">
       <section class="card terminal-chart-card">
         <div class="terminal-chart-head">
-          <div class="terminal-security-title">${renderCompanyLogo(activeListing() || {...selected, exchange: 'NSE', ticker: selected.symbol + '.NS'}, 'market-stock-avatar large', 96)}<div><div class="terminal-symbol-line"><strong>${escapeHtml(selected.symbol)}</strong><span class="badge ${trendLabel(selected).cls}">${trendLabel(selected).label}</span></div><small>${escapeHtml(selected.name)} · NSE illustrative listing</small></div></div>
+          <div class="terminal-security-title">${renderCompanyLogo(activeListing() || {...selected, exchange: 'NSE', ticker: selected.symbol + '.NS'}, 'market-stock-avatar large', 96)}<div><div class="terminal-symbol-line"><strong>${escapeHtml(selected.symbol)}</strong><span class="badge blue">Historical chart</span></div><small>${escapeHtml(selected.company_name || selected.name)} · ${escapeHtml(selected.exchange || "NSE")}</small></div></div>
           <div class="terminal-quick-actions"><button class="icon-button chart-refresh-button" id="refreshChartBtn" title="Refresh selected chart" aria-label="Refresh chart">↻</button><button class="btn" data-go="stocks" data-stock="${selected.symbol}">Full analysis ↗</button></div>
         </div>
-        <div class="terminal-price-row"><div><strong class="terminal-price">${money(selected.price)}</strong><span class="terminal-change ${selected.change>=0?'up':'down'}">${signed(selected.change)} <small>sample session</small></span></div><div class="chart-provider-status" id="chartDataStatus"><span class="status-dot idle"></span> Connecting to historical provider…</div></div>
+        <div class="terminal-price-row"><div><strong class="terminal-price">—</strong><span class="terminal-change">Awaiting historical chart</span></div><div class="chart-provider-status" id="chartDataStatus"><span class="status-dot idle"></span> Connecting to historical provider…</div></div>
         <div class="chart-wrap terminal-main-chart"><canvas id="mainChart" aria-label="Selected stock price chart with provider auto-refresh when available"></canvas></div>
-        <div class="chart-axis-hints"><span id="chartStartLabel">Earlier</span><span id="chartSourceLabel">Sample chart until provider data is available</span><span id="chartEndLabel">Latest</span></div>
+        <div class="chart-axis-hints"><span id="chartStartLabel">Earlier</span><span id="chartSourceLabel">Awaiting provider history</span><span id="chartEndLabel">Latest</span></div>
         <div class="terminal-chart-footer"><div class="chart-toolbar"><button class="segment ${state.timeframe==='1D'?'active':''}" data-range="1D">1D</button><button class="segment ${state.timeframe==='1W'?'active':''}" data-range="1W">1W</button><button class="segment ${state.timeframe==='1M'?'active':''}" data-range="1M">1M</button><button class="segment ${state.timeframe==='6M'?'active':''}" data-range="6M">6M</button><button class="segment ${state.timeframe==='1Y'?'active':''}" data-range="1Y">1Y</button></div><div class="legend"><div class="legend-item"><span class="legend-dot"></span>Price path</div><div class="legend-item"><span class="legend-dot alt"></span>Rolling average</div></div></div>
         <div class="chart-refresh-footnote"><span class="pulse-dot"></span> Auto-refresh attempts every 60 seconds when the selected provider returns chart data. Yahoo Finance may be delayed or unavailable; this is not a guaranteed live feed.</div>
       </section>
@@ -603,36 +585,29 @@ function renderDashboard() {
         <section class="card side-watchlist-card">
           <div class="side-card-head"><div><span class="eyebrow">YOUR WATCHLIST</span><h3>Keep an eye on</h3></div><button class="icon-button small-action" data-go="stocks" data-stock="RELIANCE" title="Open stock analysis">＋</button></div>
           <div class="side-watchlist-list">
-            ${['RELIANCE','TCS','ICICIBANK'].map(sym => {const s=findStock(sym);return `<button class="side-watchlist-item" type="button" data-go="stocks" data-stock="${s.symbol}"><span class="side-stock-icon">${s.symbol.slice(0,1)}</span><span class="side-stock-name"><strong>${s.symbol}</strong><small>${s.name}</small></span><span class="side-stock-price"><strong>${money(s.price).replace('.00','')}</strong><small class="${s.change>=0?'up':'down'}">${signed(s.change)}</small></span></button>`}).join('')}
+            ${['RELIANCE','TCS','ICICIBANK'].map(sym => {const s=findStock(sym);return `<button class="side-watchlist-item" type="button" data-go="stocks" data-stock="${s.symbol}"><span class="side-stock-icon">${s.symbol.slice(0,1)}</span><span class="side-stock-name"><strong>${s.symbol}</strong><small>${s.name}</small></span><span class="side-stock-price" data-quote-symbol="${s.symbol}"><strong>—</strong><small>${CONFIG.upstoxEnabled ? "Loading quote" : "Private quote unavailable"}</small></span></button>`}).join('')}
           </div>
           <button class="btn side-full-btn" data-go="surveillance">Open surveillance queue <span>→</span></button>
         </section>
-        <section class="card market-pulse-card">
-          <div class="side-card-head"><div><span class="eyebrow">MARKET PULSE</span><h3>Broad market mood</h3></div><span class="pulse-chip">DEMO</span></div>
-          <div class="pulse-headline"><strong>${positiveCount >= negativeCount ? 'Bulls hold the edge' : 'Bears lead the session'}</strong><small>Illustrative universe · ${stocks.length} sample stocks</small></div>
-          <div class="pulse-split"><span>Positive <strong>${positiveCount}</strong></span><span>Negative <strong>${negativeCount}</strong></span></div>
-          <div class="pulse-bar"><span style="width:${positiveCount / stocks.length * 100}%"></span></div>
-          <div class="pulse-legend"><span><i class="pulse-up"></i>Positive ${Math.round(positiveCount/stocks.length*100)}%</span><span><i class="pulse-down"></i>Negative ${Math.round(negativeCount/stocks.length*100)}%</span></div>
-          <div class="notice warn pulse-disclaimer">Sample breadth only. No live index/market breadth feed is connected.</div>
-        </section>
+
       </aside>
     </div>
 
     <div class="market-section-head compact-head"><div><div class="eyebrow">SURVEILLANCE SNAPSHOT</div><h2>What deserves a closer look?</h2><p>Screening signals help prioritise review; they do not establish misconduct.</p></div><button class="btn" data-go="surveillance">Explore surveillance →</button></div>
     <div class="grid grid-4 dashboard-kpis">
-      <div class="card metric-card"><div class="metric-top"><span class="metric-label">Stocks in demo universe</span><span class="metric-icon">▦</span></div><div class="metric-value">${stocks.length}</div><div class="metric-sub">Representative sample symbols</div></div>
-      <div class="card metric-card"><div class="metric-top"><span class="metric-label">High anomalies</span><span class="metric-icon">⚑</span></div><div class="metric-value">${high}</div><div class="metric-sub">Current ${state.lookbackDays}-session baseline</div></div>
-      <div class="card metric-card"><div class="metric-top"><span class="metric-label">Review queue</span><span class="metric-icon">◎</span></div><div class="metric-value">${watch + high}</div><div class="metric-sub">High + watch classifications</div></div>
-      <div class="card metric-card"><div class="metric-top"><span class="metric-label">Data connection</span><span class="metric-icon">⌁</span></div><div class="metric-value" style="font-size:20px">Provider polling</div><div class="metric-sub">Yahoo history · auto-refresh attempts</div></div>
+      <div class="card metric-card"><div class="metric-top"><span class="metric-label">Screened watchlist</span><span class="metric-icon">▦</span></div><div class="metric-value"><span data-scan-count="screened">0</span></div><div class="metric-sub">20-session provider screening</div></div>
+      <div class="card metric-card"><div class="metric-top"><span class="metric-label">High anomalies</span><span class="metric-icon">⚑</span></div><div class="metric-value"><span data-scan-count="high">0</span></div><div class="metric-sub">20-session baseline</div></div>
+      <div class="card metric-card"><div class="metric-top"><span class="metric-label">Review queue</span><span class="metric-icon">◎</span></div><div class="metric-value"><span data-scan-count="watch">0</span></div><div class="metric-sub">High + watch classifications</div></div>
+      <div class="card metric-card"><div class="metric-top"><span class="metric-label">Data connection</span><span class="metric-icon">⌁</span></div><div class="metric-value" style="font-size:20px">Provider polling</div><div class="metric-sub">Yahoo history · private Upstox quotes</div></div>
     </div>
 
     <div class="card pad monitored-securities-card">
-      <div class="card-title"><div><h3>Monitored securities</h3><small>Click a row to inspect the stock · demo metrics until provider data is loaded</small></div><button class="btn" data-go="directory">Search all NSE + BSE listings →</button></div>
-      <div class="table-wrap"><table><thead><tr><th>Stock</th><th>Price (demo)</th><th>Change</th><th>Volume ratio</th><th>Trend</th><th>Anomaly status</th></tr></thead><tbody>
-        ${stocks.map(s=>{const m=getWindowMetrics(s);return `<tr data-stock="${s.symbol}"><td><div class="stock-cell">${renderCompanyLogo({...s, exchange: 'NSE', ticker: s.symbol + '.NS'}, 'stock-logo', 64)}<div class="stock-name"><strong>${s.symbol}</strong><span>${s.name}</span></div></div></td><td>${money(s.price)}</td><td class="${s.change>=0?'up':'down'}">${signed(s.change)}</td><td>${m.volumeRatio.toFixed(1)}×</td><td>${trendBadge(s)}</td><td>${badge(m.score)}</td></tr>`}).join('')}
+      <div class="card-title"><div><h3>Monitored securities</h3><small>20-session historical screening · <span id="watchScanStatus">Not started</span></small></div><button class="btn" data-go="directory">Search all NSE + BSE listings →</button></div>
+      <div class="table-wrap"><table><thead><tr><th>Stock</th><th>${CONFIG.upstoxEnabled ? "Upstox price" : "Private quote unavailable"}</th><th>Change</th><th>Volume ratio · Classification · As of</th></tr></thead><tbody>
+        ${stocks.map(s=>{return `<tr data-stock="${s.symbol}"><td><div class="stock-cell">${renderCompanyLogo({...s, exchange: 'NSE', ticker: s.symbol + '.NS'}, 'stock-logo', 64)}<div class="stock-name"><strong>${s.symbol}</strong><span>${s.name}</span></div></div></td><td data-quote-price="${s.symbol}">—</td><td data-quote-change="${s.symbol}">—</td><td data-real-metric="${s.symbol}">Not screened</td></tr>`}).join('')}
       </tbody></table></div>
     </div>
-    <div class="notice warn dashboard-disclaimer"><strong>Data integrity:</strong> index values, stock cards and surveillance sample metrics remain illustrative. Provider-backed chart points are labelled separately. Anomaly signals are review aids, not proof of insider trading.</div>
+    <div class="notice warn dashboard-disclaimer"><strong>Data integrity:</strong> Upstox quotes and historical screening are separate. Missing data is not replaced with sample prices. Anomaly signals are review aids, not proof of insider trading.</div>
     ${pageFooter()}`;
 }
 
@@ -654,45 +629,10 @@ async function loadProviderAnalysis() {
     '<div class="notice info">Requesting historical analysis...</div>';
 
   try {
-    const url = new URL(
-      `${CONFIG.apiBaseUrl}/market/yahoo-analyze`
-    );
-
-    url.searchParams.set("symbol", analysisSymbol);
-    url.searchParams.set("exchange", directoryInstrument ? directoryInstrument.exchange : exchange);
-    url.searchParams.set("lookback_days", lookback);
-
-    const response = await fetch(url.toString(), {
-      cache: "no-store"
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      const detail = data?.detail;
-      throw new Error(typeof detail === 'string' ? detail : (detail && typeof detail === 'object' ? (detail.message || JSON.stringify(detail)) : `HTTP ${response.status}`));
-    }
-    if (directoryInstrument) cacheProviderAnalysis(directoryInstrument, Number(lookback), data);
-
-const historyUrl = new URL(
-  `${CONFIG.apiBaseUrl}/market/yahoo-history`
-);
-
-historyUrl.searchParams.set("symbol", analysisSymbol);
-historyUrl.searchParams.set("exchange", directoryInstrument ? directoryInstrument.exchange : exchange);
-historyUrl.searchParams.set("lookback_days", lookback);
-
-const historyResponse = await fetch(historyUrl.toString(), {
-  cache: "no-store"
-});
-
-const historyData = await historyResponse.json();
-
-if (!historyResponse.ok) {
-  throw new Error(
-    (typeof historyData.detail === 'string' ? historyData.detail : JSON.stringify(historyData.detail || `History HTTP ${historyResponse.status}`))
-  );
-}
+    const chosen = {...(directoryInstrument||{}),symbol:analysisSymbol,exchange:directoryInstrument?.exchange||exchange,company_name:stock.company_name||stock.name};
+    const data = await requestScreen(chosen,Number(lookback));
+    cacheProviderAnalysis(chosen,Number(lookback),data);
+    const historyData = {candles:data.candles||[]};
 
     const number = (value, digits = 2) => {
       if (
@@ -722,7 +662,7 @@ if (!historyResponse.ok) {
       ? "red"
       : classification === "Watch"
         ? "amber"
-        : "green";
+        : classification === "Normal" ? "green" : "blue";
 
     const flags = Array.isArray(data.surveillance_flags)
       ? data.surveillance_flags
@@ -848,10 +788,11 @@ if (chartValues.length >= 2) {
           </strong>
         </div>
       </div>
+      <div class="grid grid-3" style="margin-top:14px">${[['RSI 14','rsi_14'],['MACD 12/26','macd'],['MACD signal 9','macd_signal'],['MACD histogram','macd_histogram'],['Bollinger upper','bollinger_upper'],['Bollinger lower','bollinger_lower'],['SMA 50','sma_50'],['Daily volatility (20 returns, %)','volatility_20']].map(([label,key])=>`<div class="stat-box"><span>${label}</span><strong>${number(data[key])}</strong></div>`).join('')}</div>
             ${chartHtml}
       <div class="notice info" style="margin-top:14px">
        
-        <strong>Data source:</strong> Yahoo Finance historical daily data.
+        <strong>Data source:</strong> ${safe(data.provider)} historical daily data through ${safe(data.as_of)}.
         ${safe(data.ticker)} · ${safe(data.lookback_days)}-day lookback.
         This is not a real-time feed.
       </div>
@@ -875,7 +816,7 @@ if (chartValues.length >= 2) {
     const notice = document.createElement("div");
     notice.className = "notice warn";
     notice.textContent =
-      `Unable to load analysis: ${error.message}. Check that the backend is running and retry.`;
+      `Historical analysis unavailable: ${error.message}`;
     output.replaceChildren(notice);
   } finally {
     button.disabled = false;
@@ -896,7 +837,7 @@ function renderHistoricalAnalysisPanel(defaultExchange = 'NSE', lockExchange = f
       <div class="card-title">
         <div>
           <h3>Historical Provider Analysis</h3>
-          <small>Yahoo Finance · Historical daily data · Not real-time</small>
+          <small>Historical daily data · Yahoo Finance / private Upstox fallback · Not real-time</small>
         </div>
         <span class="badge blue">Backend connected</span>
       </div>
@@ -954,6 +895,7 @@ function renderDirectoryInstrumentProfile(instrument) {
       <div class="stats-6" style="margin-top:16px">${tiles || '<div class="notice info">No additional listing metadata was returned for this record.</div>'}</div>
       <div class="notice info" style="margin-top:14px">These fields describe the exchange listing. Price and volume fields are not included in the listing directory; use the historical analysis panel below to request Yahoo Finance history. Coverage varies by symbol and exchange.</div>
     </div>
+    ${window.ScripVigilQuotes?.panel(instrument) || ""}
     ${renderHistoricalAnalysisPanel(instrument.exchange, true)}
     <div class="notice warn">Historical market data is provided separately from the listing directory. The directory record does not imply a live quote or guaranteed Yahoo Finance coverage.</div>
     ${pageFooter()}`;
@@ -1091,46 +1033,11 @@ function openDirectoryInstrument(instrument) {
 
 
 function renderStocks() {
-  if (state.selectedListing) return renderDirectoryInstrumentProfile(state.selectedListing);
-  const s = findStock(state.selected);
-  const m = getWindowMetrics(s);
-  const rsi = clamp(50 + s.change * 2.1, 18, 82);
-  const sma20 = s.price * (1 - s.change * .0008);
-  const sma50 = s.price * (1 - s.change * .0014);
-  const trend = trendLabel(s);
-  return `
-    ${header('Stock analysis',s.name,`${s.symbol} · ${s.sector} · sample market session`, '<button class="btn" data-go="dashboard">← Market overview</button><button class="btn primary" data-go="forecast" data-stock="'+s.symbol+'">View market trends</button>')}
-    <div class="notice warn" style="margin-bottom:14px">The stock card and technical snapshot below remain illustrative. The chart can request provider candles, but Yahoo Finance data may be delayed or unavailable and is not a guaranteed live exchange feed.</div>
-    
-${renderHistoricalAnalysisPanel('NSE')}
-
-    <div class="detail-grid">
-      <div class="card pad">
-        <div class="stock-head"><div class="stock-title">${renderCompanyLogo({...s, exchange: 'NSE', ticker: s.symbol + '.NS'}, 'stock-big-logo', 128)}<div><strong style="font-size:16px">${s.symbol}</strong><div class="stock-symbol">${s.name}</div></div></div><div>${trendBadge(s)}</div></div>
-        <div class="price-big">${money(s.price)}</div><div class="price-change ${s.change>=0?'up':'down'}">${signed(s.change)} on the sample session</div>
-        <div class="chart-wrap"><canvas id="mainChart" aria-label="Illustrative stock price chart"></canvas></div>
-        <div class="chart-toolbar"><button class="segment ${state.timeframe==='1D'?'active':''}" data-range="1D">1D</button><button class="segment ${state.timeframe==='1W'?'active':''}" data-range="1W">1W</button><button class="segment ${state.timeframe==='1M'?'active':''}" data-range="1M">1M</button><button class="segment ${state.timeframe==='6M'?'active':''}" data-range="6M">6M</button><button class="segment ${state.timeframe==='1Y'?'active':''}" data-range="1Y">1Y</button></div>
-        <div class="legend"><div class="legend-item"><span class="legend-dot"></span>Illustrative price path</div><div class="legend-item"><span class="legend-dot alt"></span>Rolling-average guide</div></div>
-      </div>
-      <div class="card pad">
-        <div class="card-title"><div><h3>Market statistics</h3><small>Sample fields for the future data pipeline</small></div></div>
-        <div class="stats-6">
-          <div class="stat-box"><span>Reference open</span><strong>${money(s.price * .991)}</strong></div><div class="stat-box"><span>Reference high</span><strong>${money(s.price * 1.012)}</strong></div><div class="stat-box"><span>Reference low</span><strong>${money(s.price * .984)}</strong></div>
-          <div class="stat-box"><span>Volume ratio</span><strong>${m.volumeRatio.toFixed(2)}×</strong></div><div class="stat-box"><span>Volatility feature</span><strong>${s.volatility.toFixed(1)}%</strong></div><div class="stat-box"><span>RSI (illustrative)</span><strong>${rsi.toFixed(1)}</strong></div>
-        </div>
-        <div style="margin-top:17px"><div class="card-title"><h4>Technical snapshot</h4><small>Illustrative scores</small></div><div class="mini-bars">
-          ${[['Trend strength',clamp(50 + s.change*3,8,94)],['Momentum',clamp(50 + s.change*3.6,8,94)],['Volume normality',clamp(100 - Math.max(0,m.volumeRatio-1)*15,8,96)],['Market-relative movement',clamp(50 + Math.abs(s.change-.7)*3,8,94)]].map(x=>`<div class="bar-row"><span>${x[0]}</span><div class="bar-bg"><div class="bar-fill" style="width:${x[1]}%"></div></div><strong>${Math.round(x[1])}</strong></div>`).join('')}
-        </div></div>
-        <div class="notice info" style="margin-top:16px">Indicators become authoritative only after the frontend is connected to validated historical/intraday records and the calculations are implemented against that feed.</div>
-      </div>
-    </div>
-    <div class="grid grid-4" style="margin-top:15px;">
-      <div class="card pad"><div class="card-title"><h3>Trend assessment</h3>${trendBadge(s)}</div><div class="kpi-number">${s.change>=0?'+':''}${s.change.toFixed(2)}%</div><p class="subtitle" style="margin-top:6px">Current sample movement, not a future-price prediction.</p><button class="btn primary" data-go="forecast" data-stock="${s.symbol}">Open trend analysis</button></div>
-      <div class="card pad"><div class="card-title"><h3>Surveillance</h3>${badge(m.score)}</div><div class="kpi-number">${m.score}/100</div><p class="subtitle">Variable-period demo score using ${m.days} sessions.</p><button class="btn" data-go="surveillance">Review activity</button></div>
-      <div class="card pad"><div class="card-title"><h3>Reference fundamentals</h3><small>Demo figures</small></div><div class="stats-6" style="grid-template-columns:repeat(2,1fr);margin-top:12px"><div class="stat-box"><span>Market cap</span><strong>${s.marketCap}</strong></div><div class="stat-box"><span>P/E</span><strong>${s.pe.toFixed(1)}×</strong></div><div class="stat-box"><span>Beta</span><strong>${s.beta.toFixed(2)}</strong></div><div class="stat-box"><span>Sector</span><strong>${s.sector}</strong></div></div></div>
-      <div class="card pad"><div class="card-title"><h3>Data status</h3><span class="badge amber">Demo</span></div><div class="kpi-number" style="font-size:18px">Provider pending</div><p class="subtitle">No external quote API is connected in this version.</p><button class="btn" id="providerInfoBtn">Connection details</button></div>
-    </div>
-    ${pageFooter()}`;
+  if(state.selectedListing)return renderDirectoryInstrumentProfile(state.selectedListing);
+  const s=findStock(state.selected);
+  return `${header('Stock analysis',escapeHtml(s.name),`${escapeHtml(s.symbol)} · NSE watchlist`,'<button class="btn" data-go="dashboard">← Market overview</button>')}
+    ${window.ScripVigilQuotes?.panel({symbol:s.symbol,exchange:'NSE'})||''}
+    ${renderHistoricalAnalysisPanel('NSE',true)}${pageFooter()}`;
 }
 
 function renderMarketTrends() {
@@ -1147,7 +1054,7 @@ function renderMarketTrends() {
     ? '<div class="notice info" style="margin-bottom:14px">Select a real NSE/BSE company using the header search or Company Directory. No synthetic company metrics are shown on this page.</div>'
     : entry?.error
       ? `<div class="notice warn" style="margin-bottom:14px">Provider analysis unavailable for ${escapeHtml(listing.symbol)} · ${escapeHtml(listing.exchange)}: ${escapeHtml(entry.error)}. Try a shorter lookback or select another listed security.</div>`
-      : '<div class="notice info" style="margin-bottom:14px">Trend metrics below use Yahoo Finance historical records when available. Provider data may be delayed and is not a guaranteed live exchange feed.</div>';
+      : '<div class="notice info" style="margin-bottom:14px">Trend metrics use historical provider records when available. Provider data may be delayed and is not a guaranteed live exchange feed.</div>';
   return `
     ${header('Price & market trend analysis', title, subtitle, '<button class="btn" data-go="stocks">← Company details</button><button class="btn primary" data-go="surveillance">Review surveillance</button>')}
     ${listing ? `<div class="selected-company-logo-row">${renderCompanyLogo(listing, 'company-logo-feature', 128)}<div><strong>${escapeHtml(listing.company_name || listing.symbol)}</strong><small>${escapeHtml(listing.symbol)} · ${escapeHtml(listing.exchange)}${listing.isin ? ' · ISIN ' + escapeHtml(listing.isin) : ''}</small></div></div>` : ''}
@@ -1198,7 +1105,7 @@ function renderSurveillance() {
   const currentKey = listingKey(listing) + ':' + String(listing?.security_code || '');
   const tableRows = view.map((item, index) => {
     const isCurrent = listing && listingKey(item) + ':' + String(item.security_code || '') === currentKey;
-    const itemAnalysis = isCurrent ? a : null;
+    const itemAnalysis = providerAnalysisCache.get(analysisKey(item,state.lookbackDays))?.data || (isCurrent ? a : null);
     const itemLevel = itemAnalysis ? classificationLevel(itemAnalysis.classification) : 'unknown';
     return `<tr data-level="${itemLevel}">
       <td><div class="stock-cell">${renderCompanyLogo(item, 'stock-logo', 64)}<div class="stock-name"><strong>${escapeHtml(item.company_name || item.symbol)}</strong><span>${escapeHtml(item.symbol)}${item.industry ? ' · ' + escapeHtml(item.industry) : ''}</span></div></div></td>
@@ -1216,9 +1123,9 @@ function renderSurveillance() {
   const pageEnd = Math.min(totalFiltered, (state.surveillancePage + 1) * state.surveillancePageSize);
   const sourcesNote = state.directoryUniverseError
     ? `<div class="notice warn" style="margin-top:12px">Could not load full directory universe: ${escapeHtml(state.directoryUniverseError)}. Search the Company Directory to choose a listing.</div>`
-    : `<div class="notice info" style="margin-top:12px">Loaded ${allRecords.length.toLocaleString('en-IN')} exchange-listing records. Only the selected company is analysed on request; other rows are not screened until selected. Provider history is not guaranteed real-time.</div>`;
+    : `<div class="notice info" style="margin-top:12px">Loaded ${allRecords.length.toLocaleString('en-IN')} exchange-listing records. Watchlist and selected-company results are shown when available; other listings remain unscreened. Provider history is not guaranteed real-time.</div>`;
   return `
-    ${header('NSE + BSE market surveillance', listing ? `${escapeHtml(listing.company_name || listing.symbol)} surveillance review` : 'Listed company surveillance', 'Search the official NSE/BSE directory, select a security, and review its provider-backed screening response.', '<button class="btn" id="scanMarket">↻ Refresh selected analysis</button><button class="btn primary" data-go="alerts">Open Alerts & Reviews</button>')}
+    ${header('NSE + BSE market surveillance', listing ? `${escapeHtml(listing.company_name || listing.symbol)} surveillance review` : 'Listed company surveillance', 'Search the official NSE/BSE directory, select a security, and review its provider-backed screening response.', '<button class="btn" id="scanWatchlistBtn">Scan 9 NSE stocks</button><button class="btn" id="scanMarket">↻ Refresh selected analysis</button><button class="btn primary" data-go="alerts">Open Alerts & Reviews</button>')}
     ${listing ? `<div class="selected-company-logo-row">${renderCompanyLogo(listing, 'company-logo-feature', 128)}<div><strong>${escapeHtml(listing.company_name || listing.symbol)}</strong><small>${escapeHtml(listing.symbol)} · ${escapeHtml(listing.exchange)}${listing.isin ? ' · ISIN ' + escapeHtml(listing.isin) : ''}</small></div></div>` : ''}
     ${sourcesNote}
     <div class="grid grid-4" id="surveillanceSummary">
@@ -1273,10 +1180,10 @@ function renderAlerts() {
   return `
     ${header('Alert centre','Alerts & Reviews','Review screening outputs for the currently selected NSE/BSE listing and all saved provider analyses. Select any company from the header search or Company Directory; this page follows that selection. Review status is stored locally in this browser.', '<button class="btn" id="markAllReviewed">Mark visible as reviewed</button><button class="btn primary" data-go="surveillance">Back to surveillance</button>')}
     ${listing ? `<div class="selected-company-logo-row">${renderCompanyLogo(listing, 'company-logo-feature', 128)}<div><strong>${escapeHtml(listing.company_name || listing.symbol)}</strong><small>${escapeHtml(listing.symbol)} · ${escapeHtml(listing.exchange)}</small></div></div>` : ''}
-    <div class="grid grid-3">
+    <div class="grid grid-3" id="alertsSummary">
+      <div class="card metric-card"><div class="metric-top"><span class="metric-label">Saved analyses</span><span class="metric-icon">▤</span></div><div class="metric-value">${records.length}</div><div class="metric-sub">Provider results in local review log</div></div>
       <div class="card metric-card"><div class="metric-top"><span class="metric-label">High / watch flags</span><span class="metric-icon">⚑</span></div><div class="metric-value down">${flagged.length}</div><div class="metric-sub">From saved provider analyses</div></div>
       <div class="card metric-card"><div class="metric-top"><span class="metric-label">Awaiting review</span><span class="metric-icon">◐</span></div><div class="metric-value warn">${open.length}</div><div class="metric-sub">Flagged records not marked reviewed</div></div>
-      <div class="card metric-card"><div class="metric-top"><span class="metric-label">Saved analyses</span><span class="metric-icon">▤</span></div><div class="metric-value">${records.length}</div><div class="metric-sub">Provider results in local review log</div></div>
     </div>
     ${currentCard}
     <div class="card pad" style="margin-top:15px"><div class="card-title"><div><h3>Review log</h3><small>Real listed companies and recorded provider analysis only; no synthetic demo alerts.</small></div><span class="badge blue">Local review history</span></div><div style="display:grid;gap:10px;margin-top:13px">${reviewCards}</div></div>
@@ -1318,7 +1225,7 @@ function renderReports() {
 function renderMethodology() {
   return `
     ${header('About ScripVigil','Market analysis with context','ScripVigil is an academic prototype that brings stock-market trend analysis and unusual-activity surveillance into one readable workflow.', '<button class="btn primary" data-go="dashboard">← Return to overview</button>')}
-    <div class="card pad" style="background:#eef5ef;border-color:#dce9de;margin-bottom:15px"><div class="grid grid-2" style="align-items:center"><div><div class="eyebrow">Project purpose</div><h2 style="font-family:var(--font-display);font-size:27px;font-weight:600;line-height:1.2;margin:8px 0;color:#284b35">Understand market movement. Investigate unusual activity.</h2><p class="subtitle">The aim is to make relevant price, volume and event context easier to review from a single interface.</p></div><div class="grid grid-2"><div class="stat-box"><span>Primary module</span><strong>Price &amp; Trend Analysis</strong></div><div class="stat-box"><span>Surveillance module</span><strong>Variable-day anomaly</strong></div><div class="stat-box"><span>Current build</span><strong>Frontend + demo data</strong></div><div class="stat-box"><span>Backend plan</span><strong>FastAPI + PostgreSQL</strong></div></div></div></div>
+    <div class="card pad" style="background:#eef5ef;border-color:#dce9de;margin-bottom:15px"><div class="grid grid-2" style="align-items:center"><div><div class="eyebrow">Project purpose</div><h2 style="font-family:var(--font-display);font-size:27px;font-weight:600;line-height:1.2;margin:8px 0;color:#284b35">Understand market movement. Investigate unusual activity.</h2><p class="subtitle">The aim is to make relevant price, volume and event context easier to review from a single interface.</p></div><div class="grid grid-2"><div class="stat-box"><span>Primary module</span><strong>Price &amp; Trend Analysis</strong></div><div class="stat-box"><span>Surveillance module</span><strong>Variable-day anomaly</strong></div><div class="stat-box"><span>Current build</span><strong>Provider-backed prototype</strong></div><div class="stat-box"><span>Backend plan</span><strong>FastAPI + PostgreSQL</strong></div></div></div></div>
     <div class="grid grid-2">
       <div class="card pad"><div class="card-title"><h3>Market data workflow</h3><small>Backend integration planned</small></div><div class="timeline">${[['01','Data ingestion','Retrieve quote and historical OHLCV data from a provider approved for the intended use.'],['02','Data validation','Check timestamps, missing values, duplicate rows and market-session rules.'],['03','Feature calculations','Compute daily return, moving averages, RSI, volatility and volume ratios.'],['04','Market trend view','Show price history and indicator interpretation without promising future prices.']].map(x=>`<div class="timeline-item"><div class="timeline-date">Step ${x[0]}</div><div class="timeline-track"><div class="timeline-dot"></div></div><div class="timeline-content"><strong>${x[1]}</strong><p>${x[2]}</p></div></div>`).join('')}</div></div>
       <div class="card pad"><div class="card-title"><h3>Unusual-activity workflow</h3><small>Proposed methodology</small></div><div class="timeline">${[['01','Choose lookback','Use 5, 10, 20, 30 or 60 trading sessions for the baseline.'],['02','Calculate deviations','Measure return Z-score, volume ratio and volatility relative to history.'],['03','Compare context','Add market/sector movement and reliable public-event information.'],['04','Score and explain','Create a review priority score and expose the factors that contributed.'],['05','Human review','A person checks evidence; the system does not make legal conclusions.']].map(x=>`<div class="timeline-item"><div class="timeline-date">Step ${x[0]}</div><div class="timeline-track"><div class="timeline-dot"></div></div><div class="timeline-content"><strong>${x[1]}</strong><p>${x[2]}</p></div></div>`).join('')}</div></div>
@@ -1326,28 +1233,18 @@ function renderMethodology() {
     <div class="card pad" style="margin-top:15px"><div class="card-title"><h3>System architecture</h3><small>Current work and next components</small></div><div class="grid grid-4" style="margin-top:13px"><div class="stat-box"><span>Frontend</span><strong>HTML · CSS · JavaScript</strong></div><div class="stat-box"><span>Backend (planned)</span><strong>Python · FastAPI</strong></div><div class="stat-box"><span>Storage (planned)</span><strong>PostgreSQL / cache</strong></div><div class="stat-box"><span>Analytics (planned)</span><strong>Statistics + Isolation Forest</strong></div></div><div class="notice info" style="margin-top:14px">Recommended flow: approved market-data provider → backend ingestion and validation → feature calculations → trend/anomaly services → database/cache → frontend. Keep provider API secrets in the backend, never in public browser JavaScript.</div></div>
     <div class="grid grid-2" style="margin-top:15px">
       <div class="card pad"><div class="card-title"><h3>Quick glossary</h3><small>Terms used in the website</small></div><div class="reason-list"><div class="reason"><i>Return Z-score</i> How far a current return is from its selected historical average, measured in standard deviations.</div><div class="reason"><i>Volume ratio</i> Current volume divided by the average volume for the chosen baseline window.</div><div class="reason"><i>RSI</i> A momentum indicator commonly expressed on a 0–100 scale.</div><div class="reason"><i>Volatility</i> A measure of how much returns vary over a time window.</div><div class="reason"><i>Isolation Forest</i> A candidate unsupervised model for identifying observations that differ from learned historical patterns.</div></div></div>
-      <div class="card pad"><div class="card-title"><h3>Data connection status</h3><span class="badge amber">Not connected</span></div><div class="reason-list"><div class="reason"><i>✓</i> Current website runs locally with sample stock records.</div><div class="reason"><i>→</i> Choose a permitted market-data provider and confirm its quote frequency/licensing.</div><div class="reason"><i>→</i> Implement FastAPI routes and keep credentials on the server.</div><div class="reason"><i>→</i> Replace demo arrays with backend responses and display a real source timestamp.</div></div><button class="btn primary" id="providerInfoBtn" style="margin-top:15px">View integration checklist</button></div>
+      <div class="card pad"><div class="card-title"><h3>Data connection status</h3><span class="badge blue">Provider APIs</span></div><div class="reason-list"><div class="reason"><i>✓</i> Private Upstox quotes and historical provider screening are implemented.</div><div class="reason"><i>→</i> Choose a permitted market-data provider and confirm its quote frequency/licensing.</div><div class="reason"><i>→</i> Implement FastAPI routes and keep credentials on the server.</div><div class="reason"><i>→</i> Validate market-session coverage and provider permissions.</div></div><button class="btn primary" id="providerInfoBtn" style="margin-top:15px">View integration checklist</button></div>
     </div>
     <div class="notice warn" style="margin-top:15px"><strong>Important limitation:</strong> An unusual price/volume pattern is not proof of insider trading. ScripVigil is designed to prioritise activity for further review. Demo scores and prices must not be represented as real market signals or investment advice.</div>
     ${pageFooter()}`;
 }
 
 function openAlert(symbol) {
-  const s = findStock(symbol);
-  const m = getWindowMetrics(s);
-  const body = `<div class="grid grid-3"><div class="stat-box"><span>Demo anomaly score</span><strong>${m.score}/100</strong></div><div class="stat-box"><span>Volume ratio</span><strong>${m.volumeRatio.toFixed(2)}×</strong></div><div class="stat-box"><span>Return Z-score</span><strong>${m.returnZ.toFixed(2)}σ</strong></div></div>
-    <div class="reason-list" style="margin-top:15px"><div class="reason"><i>1</i> Return deviation: ${m.returnZ.toFixed(2)} standard deviations from the synthetic ${m.days}-session sample baseline.</div><div class="reason"><i>2</i> Volume ratio: ${m.volumeRatio.toFixed(2)}× the average in the selected baseline window.</div><div class="reason"><i>3</i> Volatility field: ${s.volatility.toFixed(1)}% in the demo stock record.</div><div class="reason"><i>4</i> Event context: ${s.eventProximity?'a public-event marker is included in this synthetic example.':'no public-event marker supplied in this synthetic example.'}</div></div>
-    <div class="timeline" style="margin-top:17px">${[['Baseline','Historical reference','Use comparable trading sessions to define normal behaviour.'],['Price scan','Measure return deviation','Compare current return with the selected synthetic return distribution.'],['Volume scan','Compare activity','Compare current volume with the selected rolling volume baseline.'],['Context check','Public information','A real implementation should retrieve dated and attributable public disclosures.']].map(x=>`<div class="timeline-item"><div class="timeline-date">${x[0]}</div><div class="timeline-track"><div class="timeline-dot"></div></div><div class="timeline-content"><strong>${x[1]}</strong><p>${x[2]}</p></div></div>`).join('')}</div>
-    <div class="notice warn" style="margin-top:8px">This is a synthetic demonstration record. The score is not a probability of insider trading and is not a legal finding.</div>`;
-  openModal(`${s.symbol} — Activity review`, body, '<button class="btn" id="closeModal2">Close</button><button class="btn primary" id="reviewModal">Mark reviewed</button>');
-  document.getElementById('closeModal2').onclick = closeModal;
-  document.getElementById('reviewModal').onclick = () => { closeModal(); toast(`${s.symbol} marked as reviewed in the demo workflow.`); };
+  go('surveillance',symbol);
 }
-
 function showProviderInfo() {
-  const body = `<p class="subtitle">ScripVigil currently shows sample data. To connect quotes, select a provider with the market coverage, latency and usage rights required for your project.</p><div class="reason-list"><div class="reason"><i>1</i> Create a backend endpoint such as <code>GET /api/market/quotes?symbols=TCS,INFY</code>.</div><div class="reason"><i>2</i> Store API credentials as environment variables on the backend. Do not place secrets in <code>app.js</code> or <code>config.js</code>.</div><div class="reason"><i>3</i> Return JSON fields for symbol, price, change, volume, source, timestamp and delayed/live status.</div><div class="reason"><i>4</i> Update the UI only from this validated response and display the returned timestamp and data status.</div><div class="reason"><i>5</i> Confirm provider licensing and whether quotes are real-time or delayed.</div></div><div class="notice info" style="margin-top:14px">See DATA_PROVIDER_SETUP.md in the ZIP for the integration plan and sample response shape.</div>`;
-  openModal('Market-data integration checklist', body, '<button class="btn primary" id="closeProviderModal">Got it</button>');
-  document.getElementById('closeProviderModal').onclick = closeModal;
+  openModal('Market-data integration', '<p>Yahoo Finance historical data and private Upstox quotes are connected. Historical screening uses completed prior-date candles only. Public redistribution requires permission. Missing data is not fabricated.</p>', '<button class="btn primary" id="closeProviderModal">Close</button>');
+  document.getElementById('closeProviderModal').onclick=closeModal;
 }
 
 function currentChartSelection() {
@@ -1428,7 +1325,7 @@ async function refreshMainChartData({quiet = true} = {}) {
     const latestClose = Number(latestCandle.close);
     const priorClose = priorCandle ? Number(priorCandle.close) : Number(latestCandle.open);
     const percentMove = Number.isFinite(priorClose) && priorClose !== 0 ? ((latestClose / priorClose) - 1) * 100 : null;
-    const activePrice = document.querySelector('.terminal-price, .price-big');
+    const activePrice = document.querySelector('.terminal-price, .price-big:not([data-q-price])');
     const activeChange = document.querySelector('.terminal-change, .price-change');
     if (activePrice && Number.isFinite(latestClose)) activePrice.textContent = money(latestClose);
     if (activeChange && percentMove !== null) {
@@ -1447,9 +1344,9 @@ async function refreshMainChartData({quiet = true} = {}) {
   } catch (error) {
     if (!stillCurrent()) return;
     if (!state.providerChartCandles) {
-      if (status) status.innerHTML = '<span class="status-dot idle"></span> Sample chart · provider unavailable';
+      if (status) status.innerHTML = '<span class="status-dot idle"></span> Provider chart unavailable';
       if (status) status.title = error.message;
-      if (sourceLabel) sourceLabel.textContent = 'Illustrative demo line · no provider candles received';
+      if (sourceLabel) sourceLabel.textContent = 'No provider candles received';
     } else if (status) {
       status.innerHTML = '<span class="status-dot stale"></span> Showing last provider response';
       status.title = `Refresh failed: ${error.message}`;
@@ -1482,7 +1379,7 @@ function drawChart() {
     canvas.parentElement.appendChild(tooltip);
   }
 
-  const hasProvider = Array.isArray(state.providerChartCandles) && state.providerChartCandles.length > 1;
+  const hasProvider = state.providerChartKey === `${currentChartSelection().key}:${state.timeframe}` && Array.isArray(state.providerChartCandles) && state.providerChartCandles.length > 1;
   let records = [];
   if (hasProvider) {
     records = state.providerChartCandles
@@ -1493,9 +1390,9 @@ function drawChart() {
         open: candle.open,
         high: candle.high,
         low: candle.low,
-        source: 'Yahoo Finance historical data'
+        source: 'Provider historical data'
       }));
-  } else if (state.selectedListing && ['stocks','forecast','dashboard'].includes(state.page)) {
+  } else {
     ctx.clearRect(0, 0, w, h);
     ctx.strokeStyle = '#f1e7e2';
     ctx.lineWidth = 1;
@@ -1514,15 +1411,6 @@ function drawChart() {
     canvas.onmousemove = null;
     canvas.onmouseleave = null;
     return;
-  } else {
-    const seed = state.selected.split('').reduce((sum, ch) => sum + ch.charCodeAt(0), 0);
-    const range = state.timeframe;
-    const count = range === '1D' ? 38 : range === '1W' ? 48 : range === '6M' ? 85 : range === '1Y' ? 105 : 65;
-    let value = 100 + seed % 19;
-    for (let i = 0; i < count; i++) {
-      value += Math.sin(i * .47 + seed) * .72 + Math.cos(i * .19 + seed) * .34 + .13;
-      records.push({close:value, date:`Illustrative sample point ${i + 1}`, source:'Illustrative sample data'});
-    }
   }
 
   const sourceValues = records.map(record => record.close);
@@ -1660,7 +1548,7 @@ globalSearch.addEventListener('input', () => {
           provider_symbol: item.symbol, ticker: `${item.symbol}.NS`, source: 'bundled demo list', demo: true
         }));
         searchSuggestions.innerHTML = headerSearchResults.length ? headerSearchResults.map((item, index) => `
-          <div class="suggestion" data-header-directory-index="${index}"><div class="suggestion-main">${renderCompanyLogo({...item, exchange: 'NSE', ticker: item.symbol + '.NS'}, 'symbol-box', 64)}<div><strong>${escapeHtml(item.symbol)}</strong><small>${escapeHtml(item.company_name)} · Illustrative demo entry</small></div></div><span>→</span></div>`).join('') : '<div class="suggestion"><small style="padding:12px;display:block">No matching listing found. Open Company Directory to check source status.</small></div>';
+          <div class="suggestion" data-header-directory-index="${index}"><div class="suggestion-main">${renderCompanyLogo({...item, exchange: 'NSE', ticker: item.symbol + '.NS'}, 'symbol-box', 64)}<div><strong>${escapeHtml(item.symbol)}</strong><small>${escapeHtml(item.company_name)} · Bundled watchlist entry</small></div></div><span>→</span></div>`).join('') : '<div class="suggestion"><small style="padding:12px;display:block">No matching listing found. Open Company Directory to check source status.</small></div>';
         searchSuggestions.querySelectorAll('[data-header-directory-index]').forEach(el => el.onclick = () => go('stocks', headerSearchResults[Number(el.dataset.headerDirectoryIndex)].symbol));
       }
       searchSuggestions.classList.remove('hidden');
@@ -1741,7 +1629,7 @@ document.addEventListener('click', e => {
     document.querySelectorAll('[data-sector-filter]').forEach(btn => btn.classList.toggle('active', btn === sectorButton));
     document.querySelectorAll('.market-stock-card').forEach(card => { card.style.display = sector === 'all' || card.dataset.sector === sector ? '' : 'none'; });
   }
-  if (e.target.id === 'refreshBtn') { refreshMainChartData({quiet:false}); toast('Market view refreshed; provider data will be used where available.'); }
+  if (e.target.id === 'refreshBtn') { window.ScripVigilQuotes?.refresh(true); scanWatchlist(true); refreshMainChartData({quiet:false}); toast('Market view refreshed; provider data will be used where available.'); }
   if (e.target.closest('#markAllReviewed')) {
     const now = new Date().toISOString();
     state.reviewRecords = state.reviewRecords.map(record => ({...record, review_status:'Reviewed', reviewed_at:now}));
@@ -1828,6 +1716,10 @@ document.addEventListener('click', event => {
     state.surveillancePage = state.surveillancePage + 1;
     render();
   }
+  if(event.target.closest('#scanWatchlistBtn')) {
+    const btn=event.target.closest('#scanWatchlistBtn');btn.disabled=true;btn.textContent='Screening…';
+    scanWatchlist(true).finally(()=>{if(state.page==='surveillance')render();});
+  }
   if (event.target.closest('#scanMarket')) {
     hydrateCompanyPage(state.page, {force:true});
     if (state.page === 'surveillance') loadRealDirectoryUniverse('surveillance', {force:true});
@@ -1852,9 +1744,9 @@ async function checkBackendConnection() {
 
     statusText.textContent = "API connected · chart auto-refresh";
     statusPill.title =
-      "Provider chart data is attempted every 60 seconds. Yahoo Finance may be delayed or unavailable; sample cards and index snapshots remain illustrative.";
+      "Provider chart data is attempted every 60 seconds. Yahoo Finance may be delayed or unavailable; missing quotes are not substituted.";
   } catch (error) {
-    statusText.textContent = "API offline · sample fallback";
+    statusText.textContent = "API offline · data unavailable";
     statusPill.title =
       "Backend is unreachable. Start the FastAPI server and check the connection.";
   }
@@ -1874,7 +1766,94 @@ document.addEventListener("click", event => {
 window.setInterval(() => {
   if (document.visibilityState === 'visible' && ['dashboard','stocks','forecast'].includes(state.page)) {
     refreshMainChartData({quiet:true});
+    if(state.page==='dashboard')scanWatchlist();
   }
 }, 60000);
 
+let persistentBusy=false;
+let persistentAlerts=new Map();
 render();
+
+// Phase 4: separate database-backed workspace; old browser reviews remain untouched.
+
+function mountPersistentPanel(){
+  if(!['localhost','127.0.0.1'].includes(location.hostname))return;
+  const panel=document.createElement('section');panel.id='persistentPanel';panel.className='card pad';panel.style.margin='15px 0';
+  panel.innerHTML='<h3>Persistent surveillance workspace</h3><p class="subtitle">Loading local database…</p>';
+  const summary=pageContent.querySelector('#alertsSummary,#surveillanceSummary');
+  if(summary)summary.after(panel);else pageContent.prepend(panel);
+  refreshPersistent();
+}
+async function persistentFetch(path,body){
+  const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
+  const res=await fetch(`${CONFIG.apiBaseUrl}/persistent${path}`,options);const data=await res.json();if(!res.ok)throw Error(typeof data.detail==='string'?data.detail:'Request failed');return data;
+}
+async function refreshPersistent(){
+  const panel=document.getElementById('persistentPanel');if(!panel||persistentBusy||panel.contains(document.activeElement)&&['INPUT','TEXTAREA','BUTTON','SUMMARY'].includes(document.activeElement.tagName))return;
+  persistentBusy=true;
+  try{
+    const data=await persistentFetch('/status');const alerts=state.page==='alerts'?await persistentFetch('/alerts'):[];
+    if(!panel.isConnected)return;
+    persistentAlerts=new Map(alerts.map(a=>[String(a.id),a]));
+    const historyOpen=panel.querySelector('details')?.open;
+    const scroll=panel.querySelector('.table-wrap')?.scrollLeft||0;
+    const scan=data.scan, results=data.results, total=scan?.total||data.universe_size;
+    const valid=results.filter(r=>r.score!=null).length;
+    panel.innerHTML=`<div class="card-title"><div><h3>Persistent surveillance workspace</h3><small>SQLite · 50 NSE securities · 20 completed-session baseline</small></div><div class="filter-row"><button class="btn primary" id="persistentStart" ${scan?.status==='Running'?'disabled':''}>Start 50-stock scan</button><button class="btn" id="persistentSchedule" data-enabled="${!data.schedule_enabled}">${data.schedule_enabled?'Disable daily scan':'Enable daily scan'}</button></div></div>
+    <p class="subtitle">${escapeHtml(scan?.status||'Not started')} · ${results.length}/${total} attempted · ${valid} scored · ${data.alerts_open} open alerts · ${results.filter(r=>r.classification==='Unavailable').length} unavailable · ${results.filter(r=>r.classification==='Insufficient data').length} insufficient · Daily schedule ${data.schedule_enabled?'on':'off'} (weekdays from 06:00 IST, backend must stay running)</p>
+    <progress style="width:100%" max="${total}" value="${results.length}"></progress>
+    <p class="subtitle">Last scan: ${scan?.started?escapeHtml(new Date(scan.started).toLocaleString('en-IN')):'—'} · Completed: ${scan?.finished?escapeHtml(new Date(scan.finished).toLocaleString('en-IN')):'—'}</p>
+    ${state.page==='alerts'?`<div class="table-wrap"><table><thead><tr><th>Company</th><th>Session</th><th>Score</th><th>Priority</th><th>Evidence</th><th>Review</th></tr></thead><tbody>${alerts.map(a=>`<tr><td>${escapeHtml(a.name)} (${escapeHtml(a.symbol)})</td><td>${escapeHtml(a.as_of)}</td><td>${a.score??'—'}</td><td>${classificationBadge(a.severity)}</td><td>${escapeHtml(JSON.parse(a.flags||'[]').join('; '))}</td><td>${escapeHtml(a.status)} <button class="btn" data-persistent-review="${a.id}" data-status="${a.status==='Reviewed'?'Open':'Reviewed'}">${a.status==='Reviewed'?'Reopen':'Review'}</button></td></tr>`).join('')||'<tr><td colspan="6">No persistent alerts yet.</td></tr>'}</tbody></table></div>`:`<div class="table-wrap"><table><thead><tr><th>Company</th><th>Sector</th><th>Session / source</th><th>Score</th><th>Classification</th><th>Evidence / failure</th></tr></thead><tbody>${results.map(r=>`<tr><td>${escapeHtml(r.name)} (${escapeHtml(r.symbol)})</td><td>${escapeHtml(r.sector)}</td><td>${escapeHtml(r.as_of||'—')} · ${escapeHtml(r.provider||'—')}</td><td>${r.score??'—'}</td><td>${escapeHtml(r.classification)}</td><td>${escapeHtml(r.error||JSON.parse(r.flags||'[]').join('; ')||'No flags')}</td></tr>`).join('')||'<tr><td colspan="6">Start a scan to populate the database.</td></tr>'}</tbody></table></div>`}
+    <p class="subtitle">Last completed scan with scored results: ${data.last_completed?.finished?escapeHtml(new Date(data.last_completed.finished).toLocaleString('en-IN')):'—'}</p><details ${historyOpen?'open':''}><summary>Recent scan history</summary>${data.history.map(h=>`<p class="subtitle">#${h.id} · ${escapeHtml(h.status)} · ${escapeHtml(h.started)} → ${escapeHtml(h.finished||'running')}</p>`).join('')}</details><p class="subtitle">Database alerts are separate from the legacy browser review log below. Scores prioritize review, not proof of insider trading.</p>`;
+    const tableWrap=panel.querySelector('.table-wrap');if(tableWrap)tableWrap.scrollLeft=scroll;
+  }catch(e){if(panel.isConnected)panel.innerHTML=`<h3>Persistent surveillance workspace</h3><div class="notice warn">${escapeHtml(e.message)}. Check local backend and SURVEILLANCE_LOCAL_ENABLED.</div>`;}
+  finally{persistentBusy=false;}
+}
+document.addEventListener('click',async e=>{
+  const btn=e.target.closest('#persistentStart,#persistentSchedule,[data-persistent-review]');if(!btn)return;
+  if(btn.dataset.persistentReview){openPersistentReview(btn.dataset.persistentReview);return;}
+  btn.disabled=true;
+  try{
+    if(btn.id==='persistentStart')await persistentFetch('/scan',{});
+    else if(btn.id==='persistentSchedule')await persistentFetch('/schedule',{enabled:btn.dataset.enabled==='true'});
+  }catch(error){toast(error.message);}finally{btn.disabled=false;btn.blur();refreshPersistent();}
+});
+window.setInterval(()=>{if(document.visibilityState==='visible')refreshPersistent();},5000);
+
+// Evidence-first investigation form; no AI or news conclusions are fabricated.
+async function openPersistentReview(id){
+  const a=persistentAlerts.get(String(id));if(!a){toast('Alert unavailable. Refresh and try again.');return;}
+  const flags=JSON.parse(a.flags||'[]');
+  const evidence=flags.length?flags.map(f=>`<li>${escapeHtml(f)}</li>`).join(''):'<li>No recorded screening flags.</li>';
+  openModal('Investigation workspace',`<div class="investigation-form">
+    <div><h3>${escapeHtml(a.name)} (${escapeHtml(a.symbol)})</h3><p class="subtitle">${escapeHtml(a.sector||'')} · Session ${escapeHtml(a.as_of)} · ${escapeHtml(a.provider||'Provider unavailable')}</p></div>
+    <div class="grid grid-3 investigation-metrics"><div class="stat-box"><span>Anomaly score</span><strong>${a.score==null?'—':escapeHtml(a.score)+'/100'}</strong></div><div class="stat-box"><span>Priority</span><strong>${escapeHtml(a.severity)}</strong></div><div class="stat-box"><span>Current status</span><strong>${escapeHtml(a.status)}</strong></div></div>
+    <section class="investigation-evidence"><h4>Recorded screening evidence</h4><ul>${evidence}</ul><p class="subtitle">These are statistical signals, not proof of insider trading.</p></section>
+    <section class="investigation-evidence"><h4>Investigation guidance · rule-based</h4><p>Check official corporate disclosures, company news and sector-relative movement before reaching a conclusion. AI news analysis is not connected yet.</p></section>
+    <form id="persistentReviewForm"><label for="investigationOutcome">Investigation outcome</label><select class="select" id="investigationOutcome"><option value="">Pending investigation / no conclusion</option><option>Further monitoring required</option><option>Explained by public news</option><option>False positive after review</option><option>Escalated for investigation</option></select>
+    <label for="investigationStatus">Alert status</label><select class="select" id="investigationStatus"><option value="Open" ${a.status==='Open'?'selected':''}>Open — continue investigation</option><option value="Reviewed" ${a.status==='Reviewed'?'selected':''}>Reviewed — review complete</option></select>
+    <label for="investigationNote">Analyst notes (optional)</label><textarea class="input" id="investigationNote" rows="4" maxlength="1800" placeholder="Record observations, evidence links or next steps…"></textarea><p id="investigationError" role="alert" class="subtitle"></p>
+    <div class="modal-actions"><button class="btn" type="button" id="investigationCancel">Cancel</button><button class="btn primary" type="submit" id="investigationSave">Save investigation</button></div></form>
+    <section class="investigation-evidence"><h4>Saved review history</h4><div id="investigationHistory" class="subtitle">Loading…</div></section></div>`);
+  const form=document.getElementById('persistentReviewForm'), history=document.getElementById('investigationHistory');
+  document.getElementById('investigationCancel').onclick=closeModal;
+  form.onsubmit=async e=>{e.preventDefault();const save=form.querySelector('#investigationSave'), error=form.querySelector('#investigationError');save.disabled=true;error.textContent='';
+    const status=form.querySelector('#investigationStatus').value, outcome=form.querySelector('#investigationOutcome').value, note=form.querySelector('#investigationNote').value.trim();
+    try{await persistentFetch(`/alerts/${id}/review`,{status,note:[outcome?'Outcome: '+outcome:'',note].filter(Boolean).join('\n')});if(form.isConnected&&!modalBackdrop.classList.contains('hidden'))closeModal();toast('Investigation saved.');refreshPersistent();}
+    catch(err){error.textContent=err.message;}finally{save.disabled=false;}
+  };
+  form.querySelector('#investigationOutcome').focus();
+  try{const records=await persistentFetch(`/alerts/${id}/reviews`);if(history.isConnected)history.innerHTML=records.length?records.map(r=>`<div class="investigation-history-item"><strong>${escapeHtml(r.status)} · ${escapeHtml(new Date(r.created).toLocaleString('en-IN'))}</strong><p>${escapeHtml(r.note||'No note recorded.')}</p></div>`).join(''):'No reviews saved yet.';}catch(err){if(history.isConnected)history.textContent='History unavailable: '+err.message;}
+}
+
+// News intelligence: independent from market anomaly scores.
+function renderNewsIntelligence(){return `<section class="card pad news-intelligence"><div class="card-title"><div><h2>AI News Intelligence</h2><small>Financial headlines · FinBERT · Daily sentiment (IST) · <a href="https://www.gdeltproject.org/" target="_blank" rel="noopener noreferrer">GDELT Project</a> discovery (feed dates, not verified publication dates)</small></div><button class="btn primary" id="newsScan">Collect & analyse news</button></div><p>News sentiment is independent of market anomaly scores. No relevant headlines or unavailable AI means no score.</p><div id="newsStatus" role="status">Loading…</div><p id="newsModel"></p><button class="btn" id="newsModelTest">Test FinBERT</button><p>Publication-based and discovery-based scores are separate. A discovery date is not a publication date.</p><div class="filter-row"><label>Company or symbol <input id="newsQuery" placeholder="Search company"></label><label>Publication / discovery date <input type="date" id="newsDay" value="${new Date(Date.now()+19800000).toISOString().slice(0,10)}"></label><label>Lookback <select id="newsDays"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="15">15 days</option><option value="30">30 days</option></select></label><label>Sentiment <select id="newsSentiment"><option value="all">All</option><option value="scored">Scored only</option><option value="positive">Positive</option><option value="neutral">Neutral / mixed</option><option value="negative">Negative</option></select></label><button class="btn" id="newsSearch">Search</button><button class="btn" id="newsLatest">Latest matched headlines</button><button class="btn" id="newsSectors">Sector sentiment</button><button class="btn" id="newsRisk">Corporate risk intelligence</button></div><div id="newsResults"></div><div class="filter-row"><button class="btn" id="newsPrev">Previous</button><button class="btn" id="newsNext">Next</button></div><section id="newsEvidence"></section></section>`;}
+var newsOffset=0, newsGeneration=0;
+async function newsFetch(path,post=false){const r=await fetch(`${CONFIG.apiBaseUrl}/news${path}`,post?{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}:{});const d=await r.json();if(!r.ok)throw Error(typeof d.detail==='string'?d.detail:'News request failed');return d;}
+async function loadNewsIntelligence(){const status=document.getElementById('newsStatus'),target=document.getElementById('newsResults');if(!status||!target)return;const gen=++newsGeneration;try{const s=await newsFetch('/status');if(!status.isConnected||gen!==newsGeneration)return;const details=s.run?.details?JSON.parse(s.run.details):{};status.textContent=`${s.universe} company identities · ${s.feeds.length} configured feeds · Daily scan ${s.daily_enabled?'on':'off'} · Last run: ${s.run?.status||'Not started'}${details.model_error?' · '+details.model_error:''}${details.error?' · '+details.error:''}${details.rescored_existing?' · Previously saved headlines scored: '+details.rescored_existing:''}${details.sources?.length?' · '+details.sources.map(x=>x.source+': '+(x.error||`${x.note?x.note+" · ":""}${x.downloaded??'—'} retrieved / ${x.matched} matched / ${x.scored??'—'} scored / ${x.invalid??'—'} invalid / ${x.filtered??0} filtered${x.rejections?' ('+Object.entries(x.rejections).map(([k,v])=>k+': '+v).join(', ')+')':''}`)).join('; '):''}`;document.getElementById('newsScan').disabled=s.run?.status==='Running';document.getElementById('newsModelTest').disabled=s.run?.status==='Running';document.getElementById('newsModel').textContent=`FinBERT: ${s.model_status} · Marketaux requests today (this app): ${s.marketaux_used}/50${s.model_test?' · Synthetic test: '+Object.entries(s.model_test).map(([k,v])=>k+' '+(v*100).toFixed(1)+'%').join(', '):''}`;const q=document.getElementById('newsQuery').value,day=document.getElementById('newsDay').value;const d=await newsFetch('/companies?'+new URLSearchParams({q,day,days:document.getElementById('newsDays').value,sentiment:document.getElementById('newsSentiment').value,offset:newsOffset,limit:100}));if(!target.isConnected||gen!==newsGeneration)return;target.innerHTML=`<div class="table-wrap"><table><thead><tr><th>Company</th><th>Exchange / symbol</th><th>Publication positivity /100</th><th>Discovery positivity /100</th><th>Headlines</th><th>Evidence</th></tr></thead><tbody>${d.items.map(x=>`<tr><td>${escapeHtml(x.name)}</td><td>${escapeHtml(JSON.parse(x.listings).join(', ')||'Unlisted')}</td><td>${x.score==null?(x.matched?'Not scored':'No matched news'):Number(x.score).toFixed(1)}</td><td>${x.discovery_score==null?'—':Number(x.discovery_score).toFixed(1)}</td><td>${x.matched}</td><td><button class="btn" data-news-target="${escapeHtml(x.id)}">Fetch news</button> <button class="btn" data-news-company="${escapeHtml(x.id)}">Details</button> <button class="btn" data-risk-company="${escapeHtml(x.id)}">Risk</button></td></tr>`).join('')||'<tr><td colspan="6">No matching companies.</td></tr>'}</tbody></table></div>`;document.getElementById('newsPrev').disabled=newsOffset===0;document.getElementById('newsNext').disabled=d.items.length<100;if(s.run?.status==='Running')setTimeout(()=>{if(status.isConnected&&gen===newsGeneration)loadNewsIntelligence();},5000);}catch(e){if(status.isConnected)status.textContent=e.message;}}
+document.addEventListener('click',async e=>{const b=e.target.closest('#newsScan,#newsSearch,#newsPrev,#newsNext,#newsLatest,#newsSectors,#newsModelTest,[data-news-target],[data-news-company]');if(!b)return;try{if(b.id==='newsModelTest'){await newsFetch('/model-test',true);loadNewsIntelligence();}else if(b.dataset.newsTarget){await newsFetch('/scan?'+new URLSearchParams({company_id:b.dataset.newsTarget}),true);loadNewsIntelligence();}else if(b.id==='newsScan'){b.disabled=true;await newsFetch('/scan',true);loadNewsIntelligence();}else if(b.id==='newsSectors'){const a=await newsFetch('/sectors?'+new URLSearchParams({day:document.getElementById('newsDay').value,days:document.getElementById('newsDays').value}));const t=document.getElementById('newsEvidence');if(t){t.innerHTML='<h3>Sector sentiment · monitored NSE universe only</h3>'+ (a.map(x=>`<p>${escapeHtml(x.sector)} · ${escapeHtml(x.date_basis)} · ${Number(x.score).toFixed(1)}/100 · ${x.companies} scored companies</p>`).join('')||'<p>No scored sector news for selected period.</p>');t.scrollIntoView({behavior:'smooth'});}}else if(b.id==='newsLatest'){const a=await newsFetch('/latest');const t=document.getElementById('newsEvidence');if(t){t.innerHTML='<h3>Latest matched headlines</h3>'+a.map(x=>`<p><a href="${escapeHtml(x.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(x.title)}</a> · ${escapeHtml(x.source)} · ${escapeHtml(x.date_basis||"publication")} date: ${escapeHtml(x.published)} · ${x.score==null?'Not scored: '+escapeHtml(x.score_reason||'No prediction'):Number(x.score).toFixed(1)+'/100'}${x.probabilities?' · '+Object.entries(JSON.parse(x.probabilities)).map(([k,v])=>escapeHtml(k)+' '+(v*100).toFixed(1)+'%').join(' / '):''}</p>${riskSignals(x)}`).join('');t.scrollIntoView({behavior:'smooth'});}}else if(b.id==='newsSearch'){newsOffset=0;loadNewsIntelligence();}else if(b.id==='newsPrev'||b.id==='newsNext'){newsOffset=Math.max(0,newsOffset+(b.id==='newsNext'?100:-100));loadNewsIntelligence();}else{const target=document.getElementById('newsEvidence'),id=b.dataset.newsCompany,day=document.getElementById('newsDay').value;const [a,h]=await Promise.all([newsFetch('/articles?'+new URLSearchParams({company_id:id,day,days:document.getElementById('newsDays').value})),newsFetch('/history?'+new URLSearchParams({company_id:id}))]);if(!target.isConnected)return;target.innerHTML=`<h3>Headline evidence · ${escapeHtml(id)}</h3>${a.map(x=>`<div class="card pad"><strong>${escapeHtml(x.title)}</strong><p>${escapeHtml(x.source)} · ${escapeHtml(x.date_basis||"publication")} date: ${escapeHtml(x.published)} · ${x.score==null?'Not scored: '+escapeHtml(x.score_reason||'No prediction'):Number(x.score).toFixed(1)+'/100'}${x.probabilities?' · '+Object.entries(JSON.parse(x.probabilities)).map(([k,v])=>escapeHtml(k)+' '+(v*100).toFixed(1)+'%').join(' / '):''}</p>${riskSignals(x)}<a href="${escapeHtml(x.url)}" target="_blank" rel="noopener noreferrer">Open original source</a></div>`).join('')||'<p>No headlines for selected period.</p>'}<h3>Daily score history</h3>${newsHistoryChart(h)}${h.map(x=>`<p>${escapeHtml(x.day)} · ${escapeHtml(x.date_basis)} · ${x.score}/100 · ${x.article_count} scored headlines</p>`).join('')||'<p>No scored history yet.</p>'}`;target.scrollIntoView({behavior:'smooth',block:'start'});}}catch(err){toast(err.message);b.disabled=false;}});
+
+function newsHistoryChart(h){return ['publication','discovery'].map(basis=>{const a=h.filter(x=>x.date_basis===basis).sort((a,b)=>a.day.localeCompare(b.day));if(!a.length)return '';const points=a.map((x,i)=>`${20+(a.length===1?180:i*360/(a.length-1))},${120-Math.max(0,Math.min(100,Number(x.score)))}`).join(' ');return `<div class="card pad"><strong>${basis==='publication'?'Publication-based':'Discovery-based'} score history</strong><svg role="img" aria-label="Sentiment score history, zero to one hundred" viewBox="0 0 400 140" style="width:100%;max-width:650px;display:block"><path d="M20 20H380 M20 70H380 M20 120H380" stroke="currentColor" opacity=".15"/><polyline points="${points}" fill="none" stroke="#218d76" stroke-width="2.5"/>${a.map((x,i)=>`<circle cx="${20+(a.length===1?180:i*360/(a.length-1))}" cy="${120-Math.max(0,Math.min(100,Number(x.score)))}" r="3" fill="#218d76"/>`).join('')}</svg><small>${escapeHtml(a[0].day)} – ${escapeHtml(a[a.length-1].day)} · observed days only · range 0–100</small></div>`;}).join('');}
+
+function riskSignals(a){const x=a.assessment;if(!x?.events?.length)return '';return `<div class="notice" style="margin:8px 0;overflow-wrap:anywhere"><strong>Corporate event signals · ${escapeHtml(x.attribution)}</strong>${x.events.map(v=>`<p>${escapeHtml(v.priority)} · ${escapeHtml(v.category)} · matched phrase: ${escapeHtml(v.phrase)}</p>`).join('')}<small>${escapeHtml(x.notice)}</small></div>`;}
+document.addEventListener('click',async e=>{const b=e.target.closest('#newsRisk,[data-risk-company]');if(!b)return;const t=document.getElementById('newsEvidence');if(!t)return;b.disabled=true;try{const d=await newsFetch('/risk?'+new URLSearchParams({company_id:b.dataset.riskCompany||'',day:document.getElementById('newsDay').value,days:document.getElementById('newsDays').value}));if(!t.isConnected)return;t.innerHTML=`<div class="card pad"><h2>Corporate risk intelligence</h2><p>${d.examined} stored headlines examined (up to 300). Signals are not verified misconduct. No signals does not establish safety.</p><p>${escapeHtml(d.notice)}</p>${d.market.map(m=>`<div class="card pad"><strong>Latest saved market screen · ${escapeHtml(m.symbol)} (${escapeHtml(m.exchange)})</strong><p>Session ${escapeHtml(m.as_of)} · anomaly ${m.score}/100 · ${escapeHtml(m.classification)} · ${escapeHtml(m.provider)}</p><small>Not necessarily from the same date as the news.</small></div>`).join('')}${d.items.map(a=>`<div class="card pad" style="margin-top:12px"><strong>${escapeHtml(a.title)}</strong><p>${a.companies.map(c=>escapeHtml(c.name)).join(', ')} · ${escapeHtml(a.date_basis)}: ${escapeHtml(a.published)}</p><p>FinBERT: ${a.score==null?'Not scored: '+escapeHtml(a.score_reason):Number(a.score).toFixed(1)+'/100'}</p>${riskSignals(a)}<a href="${escapeHtml(a.url)}" target="_blank" rel="noopener noreferrer">Original headline source</a></div>`).join('')||'<p>No matching event signals in the selected stored evidence.</p>'}</div>`;t.scrollIntoView({behavior:'smooth',block:'start'});}catch(err){toast(err.message);}finally{b.disabled=false;}});

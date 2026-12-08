@@ -1,0 +1,15 @@
+# Phase 4 — Persistent intelligence foundation
+
+Apply this patch after the Phase 3 card and ticker fixes. Back up your project first. The patch does not include your .env, virtual environment, or database.
+
+1. Stop both servers. Extract into the project root and replace files.
+2. In backend/.env keep UPSTOX_ACCESS_TOKEN and UPSTOX_LOCAL_ENABLED unchanged. Add SURVEILLANCE_LOCAL_ENABLED=true only if your provider permissions allow local persistence of derived screening results. Keep private, not on Render or other public hosts.
+3. From backend run ` .\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8002` (one worker, no reload recommended during scans).
+4. From root run `python serve_frontend.py`. Open http://127.0.0.1:5500 and hard refresh.
+5. Surveillance > Persistent surveillance workspace > Start 50-stock scan. Close the browser if desired, but leave the backend running. Return to see progress. Results persist in backend/data/scripvigil.db.
+6. Alerts & Reviews > Persistent surveillance workspace: review or reopen a flagged result and optionally enter notes. Old browser-based records remain separate; no migration yet.
+7. Optional: Enable daily scan. One scheduled attempt per weekday, at or after 06:00 IST, while backend runs. This uses completed-session daily history; it is not an intraday scanner. No exchange holiday calendar yet. It does not backfill missed days; if restarted on the same day after a scheduled attempt, use manual scan. No public deployment or multi-worker support.
+
+50 NSE symbols selected across broad sectors and checked against the bundled directory (dated October 2026). Actual provider coverage may differ. Uses existing Yahoo historical analysis (including existing BSE adapter only when relevant), no new Upstox storage or calls from scanner. One-second spacing between securities is a conservative starting throttle, not a provider quota guarantee. Upstox UI unchanged. No raw candles or article text stored; only derived daily score, flags, provider, session date, failures and review history. Verify provider rights before enabling persistence. Scores are not evidence of misconduct. A completed scan can include failures; see counts and individual records. Database schema for news, event and sentiment data is reserved but ingestion is not implemented. Company identities currently cover this NSE pilot; multi-exchange/unlisted entity IDs will be extended in the news phase.
+
+Tests (from project root): `python -m unittest discover -s tests -p "test_*.py"` and `node --test tests/quotes.test.cjs` (Node optional). Database API: GET /api/persistent/status, POST /api/persistent/scan with {}, POST /api/persistent/schedule with {"enabled":true}, GET /api/persistent/alerts, GET /api/persistent/alerts/{id}/reviews, POST /api/persistent/alerts/{id}/review with {"status":"Reviewed","note":"..."}. Local-only. Data persists across normal restarts; interrupted scans are marked Interrupted. Back up database with SQLite backup tools or after stopping the backend. Never commit the database or token.

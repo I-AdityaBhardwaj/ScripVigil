@@ -14,14 +14,29 @@
 <body>
   <div class="app-shell">
     <header class="site-header">
-    <div class="market-ribbon" aria-label="Illustrative market pulse">
+    <div class="market-ribbon" aria-label="Market index quotes">
       <div class="market-ribbon-inner">
-        <span class="market-ribbon-label"><i class="pulse-dot"></i> MARKET PULSE <b>· SAMPLE SNAPSHOT</b></span>
-        <span class="ribbon-quote"><strong>NIFTY 50</strong><b>25,864.40</b><em class="up">+0.82%</em></span>
-        <span class="ribbon-quote"><strong>SENSEX</strong><b>84,381.10</b><em class="up">+0.67%</em></span>
-        <span class="ribbon-quote"><strong>BANK NIFTY</strong><b>56,912.25</b><em class="up">+0.38%</em></span>
-        <span class="ribbon-quote"><strong>NIFTY IT</strong><b>42,188.60</b><em class="down">−0.21%</em></span>
-        <span class="ribbon-update">Illustrative values · not live index quotes</span>
+        <span class="market-ribbon-label"><i class="pulse-dot"></i> MARKET PULSE <b>· PRIVATE QUOTES</b></span>
+        <div class="ribbon-viewport" tabindex="0" aria-label="Market indices; scroll horizontally when paused">
+          <div class="ribbon-track">
+          <div class="ribbon-group">
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty 50"><strong>NIFTY 50</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="BSE_INDEX|SENSEX"><strong>SENSEX</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty Bank"><strong>NIFTY BANK</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty IT"><strong>NIFTY IT</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty Next 50"><strong>NIFTY NEXT 50</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty 100"><strong>NIFTY 100</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty 500"><strong>NIFTY 500</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty Midcap 100"><strong>NIFTY MIDCAP 100</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty Auto"><strong>NIFTY AUTO</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty Pharma"><strong>NIFTY PHARMA</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|Nifty FMCG"><strong>NIFTY FMCG</strong><b>—</b><em>—</em></span>
+            <span class="ribbon-quote" data-index-key="NSE_INDEX|India VIX"><strong>INDIA VIX</strong><b>—</b><em>—</em></span>
+          </div>
+          </div>
+        </div>
+        <button type="button" class="ribbon-toggle" aria-pressed="false" aria-label="Pause scrolling market ticker">Pause</button>
+        <span class="ribbon-update">Private quotes unavailable outside local mode</span>
       </div>
     </div>
       <div class="header-main">
@@ -60,6 +75,7 @@
         <button class="nav-item" data-page="directory"><span>⌕</span> Company Directory</button>
         <button class="nav-item" data-page="forecast"><span>⌁</span> Market Trends</button>
         <button class="nav-item" data-page="surveillance"><span>◎</span> Surveillance</button>
+        <button class="nav-item" data-page="news">▤ News Intelligence</button>
         <button class="nav-item" data-page="alerts"><span>⚑</span> Alerts &amp; Reviews</button>
         <button class="nav-item" data-page="reports"><span>▤</span> Reports</button>
         <button class="nav-item" data-page="methodology"><span>ⓘ</span> About &amp; Method</button>
@@ -71,7 +87,7 @@
       <footer class="site-footer">
         <div class="footer-brand"><span class="footer-mark" aria-hidden="true"><img src="assets/scripvigil-mark.svg" alt="" /></span><strong>ScripVigil</strong></div>
         <span>Stock market analysis &amp; surveillance · Academic prototype</span>
-        <span>Market values in this version are illustrative demo data.</span>
+        <span>Provider quotes and historical data are labelled separately from illustrative sample metrics.</span>
         <span class="logo-attribution">Company logos by <a href="https://www.logo.dev/" target="_blank" rel="noopener noreferrer">Logo.dev</a></span>
       </footer>
     </main>
@@ -83,6 +99,7 @@
   </div>
 
   <script src="config.js"></script>
+  <script src="quotes.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

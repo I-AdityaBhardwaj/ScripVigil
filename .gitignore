@@ -26,3 +26,42 @@ Thumbs.db
 # Optional frontend dependencies/build output
 node_modules/
 dist/
+
+# Private credentials
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Private databases
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+
+# Downloaded provider data
+backend/data/
+
+# AI models
+.cache/
+models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Temporary files
+*.log
+*.zip
+*.tmp
+.vscode/
+.idea/

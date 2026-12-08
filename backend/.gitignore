@@ -3,3 +3,54 @@
 __pycache__/
 *.pyc
 data/security_directory.json
+
+data/upstox_master.json
+data/upstox_master.tmp
+
+data/scripvigil.db*
+# Private API credentials
+.env
+.env.*
+!.env.example
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Local databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Downloaded market data
+backend/data/
+
+# AI model files
+.cache/
+models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# Archives
+*.zip
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

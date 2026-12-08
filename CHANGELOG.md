@@ -42,3 +42,12 @@
 - Added Logo.dev ticker/ISIN company logo lookup to dashboard cards, directory results, selected-company panels, surveillance, alerts/reviews, search suggestions, and reports.
 - Added local initials fallback for missing logos or unconfigured provider key.
 - Added Logo.dev attribution in the footer and setup guidance for domain-restricted publishable-key configuration.
+
+## Private quote integration
+- Added selected security quote panel, dashboard watchlist/table quote fields and market index ribbon polling.
+- Kept existing V2 provider response and Yahoo Finance history separate; quote failures show unavailable or stale data.
+- Added explicit local-only opt-in for Upstox routes and allowlisted loopback frontend server.
+- Corrected local port documentation and misleading historical-analysis error.
+
+## Phase 3
+Provider-backed watchlist sparklines and indicators, common daily screening engine, optional local instrument master and bounded watchlist scanning. See PHASE3_SETUP.md.

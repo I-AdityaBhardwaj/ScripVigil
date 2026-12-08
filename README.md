@@ -49,14 +49,14 @@ Leave the token empty until Upstox approves your application. Do not send the to
 Start the API from inside `backend`:
 
 ```powershell
-python -m uvicorn main:app --reload --port 8000
+python -m uvicorn main:app --reload --port 8002
 ```
 
-Check `http://127.0.0.1:8000/docs` to see the backend endpoints.
+Check `http://127.0.0.1:8002/docs` to see the backend endpoints.
 
 ### 3. Run the frontend
 
-Open the top-level `index.html` using VS Code Live Server. The usual local address is `http://127.0.0.1:5500`.
+From the project root run `python serve_frontend.py` and open `http://127.0.0.1:5500`. Stop VS Code Live Server first. The allowlisted server prevents accidental exposure of backend files.
 
 Open **Company Directory**. On the first request, ScripVigil downloads the official directory sources and builds a local cache. Use **Refresh official lists** to request a fresh copy. Search by name (e.g. Reliance), symbol (e.g. TCS), ISIN, or BSE security code.
 
@@ -126,3 +126,16 @@ This build includes the new ScripVigil shield/market-trend mark as local SVG ass
 The publishable key is designed for browser usage, so it is visible in frontend code once configured. Restrict it by domain. Never place an `sk_...` secret key in this repository.
 
 Logo.dev documents its stock logo URL pattern at https://www.logo.dev/products/stock-ticker-logos. Coverage varies by ticker and exchange; every Indian listing is not guaranteed to have a logo mapping.
+
+## Private Upstox quote integration (December 2026)
+
+1. Copy the updated source files over the existing project, retaining your private `backend/.env` and `.venv`.
+2. In `backend/.env`, retain `UPSTOX_ACCESS_TOKEN` and add `UPSTOX_LOCAL_ENABLED=true`. Never enable this flag on public hosting.
+3. From `backend`, run `.\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8002` (Windows).
+4. Stop Live Server. From the project root, run `python serve_frontend.py` in another terminal. Open http://127.0.0.1:5500 and hard refresh.
+5. Search TCS or TATACAP, check the new Upstox panel, then Overview and the index ribbon. Quotes poll every 30 seconds while visible. The index and remaining equity keys are candidates; unavailable keys show no data. No token is sent to the browser. Public mode retains explicitly labelled demo quotes.
+
+The backend accepts batches of up to 50 equity or supported index keys at the existing quote endpoint. The display matches the response instrument token (or exact index response key), derives previous close from last price minus net change, and keeps retrieval time, feed time and last trade time separate. It does not label quotes as live trades. Historical charts and rule-based surveillance remain independent. Remaining demo metrics are not market data. This is private development, not a public redistribution licence or production authorization system.
+
+## Phase 3
+See [PHASE3_SETUP.md](PHASE3_SETUP.md) for installation, provider-backed screening and known limitations.

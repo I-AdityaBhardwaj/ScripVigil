@@ -4,17 +4,20 @@ import io
 import json
 import re
 import statistics
+from surveillance_engine import screen
 from concurrent.futures import ThreadPoolExecutor
 import yfinance as yf
 import httpx
 from pathlib import Path
 from datetime import date, timedelta, datetime, timezone
+
 from urllib.parse import quote
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 
 
@@ -35,9 +38,25 @@ app.add_middleware(
         "http://localhost:5501",
     ],
     allow_credentials=False,
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+# Analytics quotes are for private, local use only. Never enable on public hosting.
+@app.middleware("http")
+async def private_upstox_routes(request: Request, call_next):
+    protected = {"/api/market/quote", "/api/market/history", "/api/market/analyze", "/api/instruments/search", "/api/instruments/master"}
+    if request.url.path.rstrip("/") in protected:
+        origin = request.headers.get("origin")
+        local_origins = {"http://127.0.0.1:5500", "http://localhost:5500", "http://127.0.0.1:5501", "http://localhost:5501", "http://127.0.0.1:8002", "http://localhost:8002"}
+        if (os.getenv("UPSTOX_LOCAL_ENABLED", "").lower() != "true"
+            or request.url.hostname not in {"localhost", "127.0.0.1"}
+            or not request.client or request.client.host not in {"127.0.0.1", "::1"}
+            or (origin is not None and origin not in local_origins)
+            or request.headers.get("sec-fetch-site") == "cross-site"):
+            return JSONResponse(status_code=403, content={"detail": "Upstox is restricted to explicitly enabled private local development."})
+    return await call_next(request)
 
 
 @app.get("/")
@@ -71,12 +90,12 @@ async def get_market_quote(instrument_key: str):
             detail="Upstox token is not configured yet."
         )
 
-    # Accept NSE and BSE equity instrument keys only
-    if not instrument_key.startswith(("NSE_EQ|", "BSE_EQ|")):
-        raise HTTPException(
-            status_code=400,
-            detail="Use an NSE_EQ or BSE_EQ instrument key."
-        )
+    # Batch up to 50 validated equity/index candidates per request.
+    keys = list(dict.fromkeys(k.strip() for k in instrument_key.split(",")))
+    allowed_indices = {"NSE_INDEX|Nifty 50", "BSE_INDEX|SENSEX", "NSE_INDEX|Nifty Bank", "NSE_INDEX|Nifty IT", "NSE_INDEX|Nifty Next 50", "NSE_INDEX|Nifty 100", "NSE_INDEX|Nifty 500", "NSE_INDEX|Nifty Midcap 100", "NSE_INDEX|Nifty Auto", "NSE_INDEX|Nifty Pharma", "NSE_INDEX|Nifty FMCG", "NSE_INDEX|India VIX"}
+    if not 1 <= len(keys) <= 50 or any(not (re.fullmatch(r"(?:NSE_EQ|BSE_EQ)\|[A-Z0-9]{12}", k) or k in allowed_indices) for k in keys):
+        raise HTTPException(status_code=400, detail="Supply 1–50 supported equity ISIN or index keys.")
+    instrument_key = ",".join(keys)
 
     url = "https://api.upstox.com/v2/market-quote/quotes"
 
@@ -124,6 +143,9 @@ async def get_market_quote(instrument_key: str):
             detail="Upstox returned an invalid JSON response."
         )
 
+    if not isinstance(provider_data, dict) or provider_data.get("status") != "success" or not isinstance(provider_data.get("data"), dict):
+        raise HTTPException(status_code=502, detail="Upstox did not return a successful quote response.")
+
     return {
         "provider": "Upstox",
         "data_status": "provider_response",
@@ -151,7 +173,7 @@ async def get_market_history(
             detail="Use an NSE_EQ or BSE_EQ instrument key."
         )
 
-    allowed_windows = {5, 10, 20, 30, 60}
+    allowed_windows = {5, 10, 20, 30, 60, 126}
 
     if lookback_days not in allowed_windows:
         raise HTTPException(
@@ -241,86 +263,16 @@ async def analyze_market(
     instrument_key: str,
     lookback_days: int = 20
 ):
-    # Reuse the historical data endpoint.
-    history = await get_market_history(
-        instrument_key=instrument_key,
-        lookback_days=lookback_days
-    )
-
-    candles = history["candles"]
-
-    if len(candles) < 2:
-        raise HTTPException(
-            status_code=422,
-            detail="Not enough historical records for analysis."
-        )
-
-    closes = [float(c["close"]) for c in candles]
-    volumes = [float(c["volume"]) for c in candles]
-
-    latest_close = closes[-1]
-    previous_close = closes[-2]
-    latest_volume = volumes[-1]
-
-    price_change_pct = (
-        ((latest_close - previous_close) / previous_close) * 100
-        if previous_close else None
-    )
-
-    # Moving averages use the available requested history.
-    sma_5 = (
-        sum(closes[-5:]) / 5
-        if len(closes) >= 5 else None
-    )
-
-    sma_20 = (
-        sum(closes[-20:]) / 20
-        if len(closes) >= 20 else None
-    )
-
-    # Compare the latest volume with earlier daily volumes.
-    baseline_volumes = [
-        volume for volume in volumes[:-1] if volume > 0
-    ]
-
-    average_volume = (
-        sum(baseline_volumes) / len(baseline_volumes)
-        if baseline_volumes else None
-    )
-
-    volume_ratio = (
-        latest_volume / average_volume
-        if average_volume and average_volume > 0 else None
-    )
-
-    flags = []
-
-    if price_change_pct is not None and abs(price_change_pct) >= 3:
-        flags.append("Large daily price movement")
-
-    if volume_ratio is not None and volume_ratio >= 2:
-        flags.append("Unusually high trading volume")
-
-    return {
-        "instrument_key": instrument_key,
-        "lookback_days": lookback_days,
-        "data_status": "historical",
-        "latest_close": latest_close,
-        "daily_change_percent": round(price_change_pct, 2)
-            if price_change_pct is not None else None,
-        "sma_5": round(sma_5, 2) if sma_5 is not None else None,
-        "sma_20": round(sma_20, 2) if sma_20 is not None else None,
-        "latest_volume": latest_volume,
-        "average_previous_volume": round(average_volume, 2)
-            if average_volume is not None else None,
-        "volume_ratio": round(volume_ratio, 2)
-            if volume_ratio is not None else None,
-        "surveillance_flags": flags,
-        "note": (
-            "Rule-based screening only. Flags identify unusual "
-            "market behaviour and do not establish insider trading."
-        )
-    }
+    # Fetch sufficient warm-up history for the indicators and screening baseline.
+    if lookback_days not in {5, 10, 20, 30, 60}:
+        raise HTTPException(400, "Invalid lookback")
+    history = await get_market_history(instrument_key=instrument_key, lookback_days=126)
+    try:
+        result = screen([c for c in history["candles"] if str(c["timestamp"])[:10] < datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()], lookback_days)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {**result, "provider":"Upstox", "instrument_key":instrument_key,
+            "lookback_days":lookback_days, "data_status":"historical", "real_time":False}
 
 
 @app.get("/api/instruments/search")
@@ -795,101 +747,15 @@ def analyze_yahoo_market(
             },
         )
 
-    history = history.dropna(subset=["Close"]).sort_index()
-    window = history.tail(lookback_days + 1)
-    if len(window) < 3:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "message": "Insufficient historical records for analysis.",
-                "symbol": symbol,
-                "exchange": exchange,
-                "ticker": ticker,
-                "records_found": len(window),
-                "lookback_days_requested": lookback_days,
-                "tickers_tried": candidates,
-                "attempts": attempts,
-            },
-        )
-
-    closes = [float(value) for value in window["Close"]]
-    volume_series = history["Volume"] if "Volume" in history.columns else [0.0] * len(history)
-    volume_values = []
-    for value in list(volume_series.tail(lookback_days + 1)):
-        try:
-            number = float(value)
-            volume_values.append(number if number == number else 0.0)
-        except (TypeError, ValueError):
-            volume_values.append(0.0)
-    if len(volume_values) < len(closes):
-        volume_values = [0.0] * (len(closes) - len(volume_values)) + volume_values
-    volumes = volume_values[-len(closes):]
-
-    returns = [
-        (closes[i] / closes[i - 1] - 1) * 100
-        for i in range(1, len(closes))
-        if closes[i - 1] != 0
-    ]
-    if len(returns) < 2:
-        raise HTTPException(status_code=422, detail="Insufficient price changes for anomaly analysis.")
-
-    latest_return = returns[-1]
-    previous_returns = returns[:-1]
-    avg_return = statistics.mean(previous_returns) if previous_returns else 0.0
-    return_std = statistics.stdev(previous_returns) if len(previous_returns) >= 2 else 0.0
-    z_score = ((latest_return - avg_return) / return_std) if return_std > 0 else None
-
-    previous_volumes = [value for value in volumes[:-1] if value > 0]
-    avg_volume = statistics.mean(previous_volumes) if previous_volumes else None
-    latest_volume = volumes[-1] if volumes else 0.0
-    volume_ratio = latest_volume / avg_volume if avg_volume and avg_volume > 0 else None
-
-    anomaly_score = None
-    if z_score is not None and volume_ratio is not None:
-        return_component = min(abs(z_score) / 4, 1) * 50
-        volume_component = min(max(volume_ratio - 1, 0) / 3, 1) * 50
-        anomaly_score = round(return_component + volume_component)
-
-    flags = []
-    if z_score is not None and abs(z_score) >= 2:
-        flags.append("Unusual daily price movement")
-    if volume_ratio is not None and volume_ratio >= 1.5:
-        flags.append("Elevated trading volume")
-    if z_score is not None and abs(z_score) >= 2 and volume_ratio is not None and volume_ratio >= 1.5:
-        classification = "High"
-    elif flags:
-        classification = "Watch"
-    else:
-        classification = "Normal"
-
-    all_closes = [float(value) for value in history["Close"]]
-    sma_5 = statistics.mean(all_closes[-5:]) if len(all_closes) >= 5 else None
-    sma_20 = statistics.mean(all_closes[-20:]) if len(all_closes) >= 20 else None
-
-    return {
-        "provider": getattr(history, "attrs", {}).get("scripvigil_provider", "Yahoo Finance"),
-        "data_status": "historical_provider_data",
-        "real_time": False,
-        "symbol": symbol,
-        "exchange": exchange,
-        "ticker": ticker,
-        "lookback_days": lookback_days,
-        "records_used": len(window) - 1,
-        "latest_close": round(closes[-1], 2),
-        "daily_change_percent": round(latest_return, 2),
-        "sma_5": round(sma_5, 2) if sma_5 is not None else None,
-        "sma_20": round(sma_20, 2) if sma_20 is not None else None,
-        "return_z_score": round(z_score, 2) if z_score is not None else None,
-        "latest_volume": int(latest_volume),
-        "average_previous_volume": round(avg_volume, 2) if avg_volume is not None else None,
-        "volume_ratio": round(volume_ratio, 2) if volume_ratio is not None else None,
-        "anomaly_score": anomaly_score,
-        "classification": classification,
-        "surveillance_flags": flags,
-        "ticker_attempts": attempts,
-        "method": "Rule-based screening using historical return variation and relative volume. Not a trained ML model.",
-        "warning": "Anomaly scores are screening signals, not probabilities of insider trading or evidence of wrongdoing.",
-    }
+    candles = [{"date": timestamp.strftime("%Y-%m-%d"), "close": row["Close"],
+                "volume": row.get("Volume")} for timestamp, row in history.sort_index().iterrows()]
+    try:
+        result = screen([c for c in candles if c["date"] < datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()], lookback_days)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {**result, "provider":getattr(history, "attrs", {}).get("scripvigil_provider", "Yahoo Finance"),
+            "data_status":"historical_provider_data", "real_time":False, "symbol":symbol,
+            "exchange":exchange, "ticker":ticker, "lookback_days":lookback_days, "ticker_attempts":attempts}
 
 
 # ---------------------------------------------------------------------------
@@ -1699,3 +1565,19 @@ def get_yahoo_chart(
         "ticker_attempts": attempts,
         "candles": candles,
     }
+
+
+@app.get('/api/instruments/master')
+def instrument_master():
+    from instrument_master import load
+    data = load()
+    if data is None:
+        raise HTTPException(503, 'Run python instrument_master.py locally to synchronize the official master.')
+    return data
+
+# Phase 4: local, single-worker persistence and completed-session scanner.
+from persistent_api import install as install_persistent
+persistent_scanner = install_persistent(app, analyze_yahoo_market)
+
+from news_intelligence import install as install_news
+install_news(app)

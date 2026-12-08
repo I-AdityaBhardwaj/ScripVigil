@@ -14,6 +14,8 @@ window.SCRIPTVIGIL_CONFIG = {
   )
   ? 'http://127.0.0.1:8002/api'
   : 'https://scripvigil.onrender.com/api',
+  upstoxEnabled: ['localhost', '127.0.0.1'].includes(window.location.hostname),
+  quoteRefreshInterval: 30000,
   defaultLookbackDays: 20,
   lookbackOptions: [5, 10, 20, 30, 60],
   currency: 'INR',
